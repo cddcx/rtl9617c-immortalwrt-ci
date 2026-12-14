@@ -125,8 +125,6 @@ jobs:
           git clone --depth 1 -b 27.x https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
           # 默认配置调整（与 wrt_release update_mosdns_deconfig 一致）：缓存 8000→300、端口 5335→5336
           sed -i 's/8000/300/g; s/5335/5336/g' feeds/mosdns/luci-app-mosdns/root/etc/config/mosdns
-          # pon-control 数据面补丁：PLOAM 分配 Alloc-ID 兼容 + 孤儿 T-CONT 上行路径合成 + MIB 调试导出
-          ( cd feeds/rtl9617c/rtl9617c-pon-control && git apply "$GITHUB_WORKSPACE/.github/patches/pon-control-data-plane.patch" )
           ./scripts/feeds install -a
 
       - name: Generate per-device config
