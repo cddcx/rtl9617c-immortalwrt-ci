@@ -114,13 +114,20 @@ jobs:
       - name: Update and install feeds
         run: |
           ./scripts/feeds update -a
+          # mosDNS 处理参考 ZqinKing/wrt_release：mosdns/luci-app-mosdns/geo2txt 整套
+          # 来自 sbwml/luci-app-mosdns v5 feed；删除官方 packages feed 的同名包，
+          # 避免 APK 同名文件冲突（硬错误）。
+          rm -rf feeds/packages/net/mosdns
+          # luci-app-mosdns 依赖 v2ray-geoip/geosite：删除官方 v2ray-geodata，换 sbwml 版（geodata feed）
+          rm -rf feeds/packages/net/v2ray-geodata
+          # mosdns v5.3.4 go.mod 要求 go>=1.24.9，官方 golang 可能偏旧：按 wrt_release 换 sbwml golang 27.x
+          rm -rf feeds/packages/lang/golang
+          git clone --depth 1 -b 27.x https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
+          # 默认配置调整（与 wrt_release update_mosdns_deconfig 一致）：缓存 8000→300、端口 5335→5336
+          sed -i 's/8000/300/g; s/5335/5336/g' feeds/mosdns/luci-app-mosdns/root/etc/config/mosdns
+          # pon-control 数据面补丁：PLOAM 分配 Alloc-ID 兼容 + 孤儿 T-CONT 上行路径合成 + MIB 调试导出
+          ( cd feeds/rtl9617c/rtl9617c-pon-control && git apply "$GITHUB_WORKSPACE/.github/patches/pon-control-data-plane.patch" )
           ./scripts/feeds install -a
-          # fix: packages feed 的 mosdns 与 small feed 的 luci-app-mosdns 都安装
-          # /etc/init.d/mosdns，APK 视为文件冲突硬错误导致 package/install 失败。
-          # 去掉 packages feed mosdns 的 init 脚本安装行，保留 luci-app-mosdns 自带的版本。
-          # （kenzok8 feed 已移除、无 luci-app-mosdns 冲突后此补丁不再需要，mosdns 保留自带 init）
-          sed -i '/mosdns-init-openwrt/d' feeds/packages/net/mosdns/Makefile
-          grep -c "mosdns-init-openwrt" feeds/packages/net/mosdns/Makefile || true
 
       - name: Generate per-device config
         run: |
@@ -134,14 +141,14 @@ jobs:
           CONFIG_PACKAGE_luci-theme-vantage=y
           CONFIG_PACKAGE_luci-app-rtl9617c-pon=y
           CONFIG_PACKAGE_tcpdump=y
-          # DNS 加速三件套（本体：上游 packages；界面：smartdns/adguardhome=上游 luci，mosdns=small）
+          # DNS 加速三件套（smartdns/adguardhome：本体=上游 packages，界面=上游 luci；mosdns 全套=sbwml v5 feed）
           CONFIG_PACKAGE_smartdns=y
           CONFIG_PACKAGE_luci-app-smartdns=y
           CONFIG_PACKAGE_mosdns=y
           CONFIG_PACKAGE_luci-app-mosdns=y
           CONFIG_PACKAGE_adguardhome=y
           CONFIG_PACKAGE_luci-app-adguardhome=y
-          # PassWall（界面=上游 luci，依赖以上游 packages 为主，数据包来自 small）
+          # PassWall（界面=上游 luci，依赖全部来自上游 packages，small feed 已移除）
           CONFIG_PACKAGE_luci-app-passwall=y
           # usque（本体+界面均为 usque feed）
           CONFIG_PACKAGE_usque=y
