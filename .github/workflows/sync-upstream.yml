@@ -1,7 +1,7 @@
 name: Sync Upstream
 
 # 每天自动同步上游 crysister/rtl9617c-immortalwrt master 到本仓库。
-# 合并推送 master 后会自动触发 Build Firmware Release 工作流：
+# 合并推送 main 后会自动触发 Build Firmware Release 工作流：
 # 完整编译并发布以日期（YYMMDD）为版本号的正式 Release。
 #
 # 本仓库自定义内容（上游没有或需覆盖）在合并冲突时自动处理：
@@ -44,13 +44,13 @@ jobs:
       - name: Check for new upstream commits
         id: check
         run: |
-          COUNT=$(git rev-list --count master..upstream/master)
+          COUNT=$(git rev-list --count main..upstream/master)
           echo "upstream new commits: $COUNT"
           if [ "$COUNT" -eq 0 ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
-            git log --oneline master..upstream/master | head -20
+            git log --oneline main..upstream/master | head -20
           fi
 
       - name: Merge upstream (auto-resolve custom-file conflicts)
@@ -96,10 +96,10 @@ jobs:
           git commit --no-edit
           echo "merged=auto" >> "$GITHUB_OUTPUT"
 
-      - name: Push synced master
+      - name: Push synced main
         if: steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto'
         run: |
-          git push origin master
+          git push origin main
           echo "synced: ${{ steps.merge.outputs.merged }}"
 
       - name: Report merge conflicts

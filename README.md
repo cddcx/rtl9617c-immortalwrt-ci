@@ -7,6 +7,7 @@
 - **每日自动同步上游**：每天北京时间 04:00 自动 merge 上游 crysister master，保持代码最新
 - **每日自动构建发布**：上游有更新即自动编译，构建成功直接发布以日期为版本号的正式 Release
 - **集成网络增强包**：usque / PassWall / smartdns / mosdns / AdGuard Home / WireGuard 全部内置并带 LuCI 管理界面
+
 - **按型号发布固件**：8 个设备型号矩阵并行编译，Release 中独立出包，文件名带日期编号
 
 ## 支持设备
@@ -64,7 +65,7 @@
 
 | 工作流 | 触发 | 作用 |
 |---|---|---|
-| `Build Firmware Release` | master 推送 / `v*` tag / 手动 | 8 设备矩阵编译并发布正式 Release（日期版本号；`v*` tag 用 tag 名） |
+| `Build Firmware Release` | main 推送 / `v*` tag / 手动 | 8 设备矩阵编译并发布正式 Release（日期版本号；`v*` tag 用 tag 名） |
 | `Sync Upstream` | 每天北京时间 04:00 / 手动 | merge 上游 crysister master；工作流与自定义 feed（kenzok8 系）冲突自动按本仓库版本保留，其余冲突中止并报错；同步后自动触发构建发布 |
 
 构建环境要点（`.github/workflows/release.yml`）：

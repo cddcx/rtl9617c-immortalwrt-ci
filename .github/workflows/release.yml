@@ -1,7 +1,7 @@
 name: Build Firmware Release
 
 on:
-  # 所有 push（master 分支 / v* tag），job 内按 ref 分流
+  # 所有 push（main 分支 / v* tag），job 内按 ref 分流
   push:
   # 手动触发：可在 Actions 页面选择是否发布 Release
   workflow_dispatch:
@@ -29,10 +29,10 @@ env:
 jobs:
   build:
     name: Build ${{ matrix.display }}
-    # 仅 master 分支、v* tag 与手动触发执行（其他分支推送跳过）
+    # 仅 main 分支、v* tag 与手动触发执行（其他分支推送跳过）
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.ref == 'refs/heads/master' ||
+      github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/tags/v')
     # 固定 24.04：wfo/pe-offload 固件构建需要 clang-18/lld-18（Makefile 优先选用带版本号工具），
     # ubuntu-latest 只有 clang 20+，其 lld orphan-section 处理会导致 PE code overlaps mailbox 链接失败
@@ -242,7 +242,7 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          # v* tag → tag 名即版本号；其余（master 推送/每日同步/手动 dispatch）
+          # v* tag → tag 名即版本号；其余（main 推送/每日同步/手动 dispatch）
           # → 日期版本号（261209 式 YYMMDD），同天构建覆盖更新同一 Release
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('{0}', steps.stamp.outputs.stamp) }}
           name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Release {0}', steps.stamp.outputs.stamp) }}
