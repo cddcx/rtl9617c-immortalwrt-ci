@@ -107,17 +107,20 @@ jobs:
         if: steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto'
         run: |
           sleep 10
-          HTTP_CODE=$(curl -sf -o /tmp/dispatch.log -w '%{http_code}' -X POST \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/release.yml/dispatches" \
-            -d '{"ref":"main","inputs":{"upload_release":"true"}}') || HTTP_CODE=000
-          echo "dispatch http_code=$HTTP_CODE"
-          if [ "$HTTP_CODE" != "204" ]; then
-            cat /tmp/dispatch.log 2>/dev/null || true
-            echo "::error::构建触发失败，请手动在 Actions 页面 Run workflow"
-            exit 1
-          fi
+          # 重试 4 次（网络抖动/GitHub API 偶发无响应会导致 http_code=000，单次尝试会漏构建）
+          for i in 1 2 3 4; do
+            HTTP_CODE=$(curl -sf --max-time 30 -o /tmp/dispatch.log -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/release.yml/dispatches" \
+              -d '{"ref":"main","inputs":{"upload_release":"true"}}') || HTTP_CODE=000
+            echo "attempt $i dispatch http_code=$HTTP_CODE"
+            [ "$HTTP_CODE" = "204" ] && exit 0
+            sleep 20
+          done
+          cat /tmp/dispatch.log 2>/dev/null || true
+          echo "::error::构建触发失败（已重试 4 次），请手动在 Actions 页面 Run workflow"
+          exit 1
 
       - name: Report merge conflicts
         if: steps.merge.outputs.merged == 'conflict'
