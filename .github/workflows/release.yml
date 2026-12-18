@@ -83,14 +83,6 @@ jobs:
           rustup target list --installed
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Cache ccache
-        uses: actions/cache@v5
-        with:
-          path: ~/.ccache
-          key: ccache-rtl9617c-${{ github.sha }}
-          restore-keys: |
-            ccache-rtl9617c-
-
       - name: Cache toolchain
         uses: actions/cache@v5
         with:
@@ -132,16 +124,22 @@ jobs:
             gomod-rtl9617c-
 
       # 包/内核增量编译缓存：build_dir 里每个包有编译戳，未变的包 make 直接跳过。
-      # 排除 toolchain/host 子目录（已有独立缓存），target staging 一并缓存以支持
-      # 内核模块打包增量。上游大更新时命中率下降属正常，小更新时近乎全命中。
+      # 排除项：
+      #   toolchain/host 子目录——已有独立缓存
+      #   root* 各设备 rootfs 暂存——体积大且可由 ipk 分钟级重组
+      #   bin/targets 最终镜像——体积大且打包阶段分钟级重建
+      # 注意：GitHub 单缓存上限 10GB，之前整树缓存因超限从未保存成功（上传后被
+      # 静默拒收），排除大目录后归档约 4-6GB 才能真正落盘。
       - name: Cache package & kernel build tree
         uses: actions/cache@v5
         with:
           path: |
             bin
+            !bin/targets
             build_dir
             !build_dir/toolchain-*
             !build_dir/host*
+            !build_dir/target-*/root*
             staging_dir/target-*
             tmp/pkginfo
           key: pkgbuild-rtl9617c-${{ github.sha }}
