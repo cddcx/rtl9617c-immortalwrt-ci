@@ -83,6 +83,18 @@ jobs:
           rustup target list --installed
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      # ccache 缓存：CCACHE_DIR 必须在 env 中用绝对路径（$HOME/.ccache）——
+      # GitHub Actions 的 env: 不会展开 ~，写 "~/.ccache" 会让 ccache 使用字面路径，
+      # 与 actions/cache 的 path: ~/.ccache（会展开成 /home/runner/.ccache）不是同一目录，
+      # 导致缓存目录永远是空的、从未保存成功。
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: ~/.ccache
+          key: ccache-rtl9617c-${{ github.sha }}
+          restore-keys: |
+            ccache-rtl9617c-
+
       - name: Cache toolchain
         uses: actions/cache@v5
         with:
@@ -235,14 +247,19 @@ jobs:
       - name: Compile firmware
         id: compile
         env:
-          CCACHE_DIR: ~/.ccache
+          CCACHE_DIR: ${{ runner.home }}/.ccache
           CCACHE_COMPILERCHECK: '%compiler%'
           CCACHE_COMPRESSION: zstd
           CCACHE_MAXSIZE: 2G
         run: |
           set -o pipefail
+          # 编译前后打印 ccache 统计，验证 wrapper 是否真的生效
+          echo "=== ccache BEFORE ==="
+          ccache -s || true
           make -j$(nproc) 2>&1 | tee build.log || \
           make -j1 V=s 2>&1 | tee build.log
+          echo "=== ccache AFTER ==="
+          ccache -s || true
 
       - name: Upload build logs on failure
         if: failure()
