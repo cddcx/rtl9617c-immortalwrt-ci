@@ -83,14 +83,25 @@ jobs:
           rustup target list --installed
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      # 缓存 key 策略：GitHub cache 的 key 不可变，精确命中后 post-job 不再保存新内容。
+      # - toolchain / host：内容稳定 → 固定 key（v1），一次落盘长期命中；上游工具链/feed 大版本
+      #   升级需刷新时手动把 v1 递增（v2）；restore-keys 保留同前缀做首次/兜底还原。
+      # - ccache / Go 构建/模块：内容随每次编译演进，固定 key 会把缓存冻结在首次快照 →
+      #   按 ISO 周轮换 key（同周精确命中不重复上传，跨周落一份最新快照，旧周靠 7 天/配额淘汰）。
+      # - pkgbuild（build_dir/staging_dir/target/bin，4~6GB）：随每次提交变化且体积最大，sha key
+      #   每次新增副本必然突破 10GB 配额引发抖动 → 已移除，不再缓存。
+      - name: Compute weekly cache rotation
+        id: cacheweek
+        run: echo "week=$(date -u '+%G-W%V')" >> "$GITHUB_OUTPUT"
+
       # ccache 验证：rules.mk 强制 export CCACHE_DIR=$(TOPDIR)/.ccache，
       # 会覆盖 workflow env。因此缓存路径必须是 .ccache（相对 GITHUB_WORKSPACE=TOPDIR），
-      # 与 make 实际写入目录一致；main 用独立 key 前缀，避免与 dev 争抢配额。
+      # 与 make 实际写入目录一致。
       - name: Cache ccache
         uses: actions/cache@v5
         with:
           path: .ccache
-          key: ccache-rtl9617c-${{ github.sha }}
+          key: ccache-rtl9617c-${{ steps.cacheweek.outputs.week }}
           restore-keys: |
             ccache-rtl9617c-
 
@@ -100,7 +111,7 @@ jobs:
           path: |
             staging_dir/toolchain-*
             build_dir/toolchain-*
-          key: toolchain-rtl9617c-${{ github.sha }}
+          key: toolchain-rtl9617c-v1
           restore-keys: |
             toolchain-rtl9617c-
 
@@ -111,7 +122,7 @@ jobs:
             staging_dir/host
             staging_dir/hostpkg
             build_dir/host
-          key: host-rtl9617c-${{ github.sha }}
+          key: host-rtl9617c-v1
           restore-keys: |
             host-rtl9617c-
 
@@ -121,7 +132,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: tmp/go-build
-          key: gobuild-rtl9617c-${{ github.sha }}
+          key: gobuild-rtl9617c-${{ steps.cacheweek.outputs.week }}
           restore-keys: |
             gobuild-rtl9617c-
 
@@ -130,32 +141,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: dl/go-mod-cache
-          key: gomod-rtl9617c-${{ github.sha }}
+          key: gomod-rtl9617c-${{ steps.cacheweek.outputs.week }}
           restore-keys: |
             gomod-rtl9617c-
-
-      # 包/内核增量编译缓存：build_dir 里每个包有编译戳，未变的包 make 直接跳过。
-      # 排除项：
-      #   toolchain/host 子目录——已有独立缓存
-      #   root* 各设备 rootfs 暂存——体积大且可由 ipk 分钟级重组
-      #   bin/targets 最终镜像——体积大且打包阶段分钟级重建
-      # 注意：GitHub 单缓存上限 10GB，之前整树缓存因超限从未保存成功（上传后被
-      # 静默拒收），排除大目录后归档约 4-6GB 才能真正落盘。
-      - name: Cache package & kernel build tree
-        uses: actions/cache@v5
-        with:
-          path: |
-            bin
-            !bin/targets
-            build_dir
-            !build_dir/toolchain-*
-            !build_dir/host*
-            !build_dir/target-*/root*
-            staging_dir/target-*
-            tmp/pkginfo
-          key: pkgbuild-rtl9617c-${{ github.sha }}
-          restore-keys: |
-            pkgbuild-rtl9617c-
 
       - name: Update and install feeds
         run: |
