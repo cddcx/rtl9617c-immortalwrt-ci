@@ -84,24 +84,22 @@ jobs:
           rustup target list --installed
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      # ===== 动态缓存（v3：内容指纹寻址 + 随用随编译）=====
-      # 目标：缓存随源码内容自动更新，不再手动 bump key；内容不变时零上传、整段跳过编译，
-      # 内容变化时只重编受影响的那一层（tools 包级 / toolchain 整层 / 框架变更双层重建）。
-      # 1) ccache / Go build / Go mod：随每次编译演进 → 按 ISO 周轮换 key（同周精确命中不重复
-      #    上传，跨周落新快照，旧周 7 天过期）；dev 只读复用 main。
-      # 2) host tools：key 含 host_fp = sha256(FW_FP + tools/** 内容)。tools/* 任一文件变 → 新
-      #    key 落新快照；还原旧前缀快照后按 OpenWrt 的 .prepared<PKG_FILES_MD5> 哈希（源码 mtime
-      #    内容派生）只重编变化的包，其余包刷新构建戳后跳过 —— 即“随用随编译”。
-      # 3) toolchain：key 含 tc_fp = sha256(FW_FP + toolchain/** 内容)。toolchain 的 AUTOREBUILD
-      #    被 OpenWrt 关闭（纯 .prepared 命名、无哈希/rdep），无法靠时间戳判断补丁变化 → key
-      #    未精确命中就整层清掉冷编。
-      # 4) 构建框架（rules.mk + host/toolchain 相关 include/*.mk + config/Config-build.in）变化 →
-      #    fwprobe 探针缓存记录的 FW_FP 与当前不一致 → 清掉 host + toolchain 冷编。
-      # 5) pkgbuild（build_dir/staging_dir/target/bin）体积 4~6GB 且随提交变化，仍不缓存。
-      - name: Compute weekly cache rotation
-        id: cacheweek
-        run: echo "week=$(date -u '+%G-W%V')" >> "$GITHUB_OUTPUT"
-
+      # ===== 动态缓存（v4：内容指纹寻址 + 滚动最新快照 + 仅 main 写缓存）=====
+      # 在 v3 基础上按 ba5f3f3 构建实测复盘修正：
+      # 1) restore 与 save 拆开：restore 对所有 ref 只读，save 仅在 refs/heads/main 且编译成功后执行，
+      #    避免 tag/手动构建（非 main ref）写入副本占配额、与 main 互相 prune。
+      # 2) 随编译演进的缓存（ccache / Go build / Go mod）改为“滚动快照”：key 带本次 run_id
+      #    （每次唯一），restore-keys 取最新 v4 快照，成功后始终保存本轮新快照，Prune 只留最新
+      #    1 份 —— 解决周 key 精确命中后不保存导致缓存冻结在旧快照的问题。
+      # 3) host tools 路径加入 build_dir/hostpkg 并刷新其构建戳：实测 v2 每次仍重编 ~18 个
+      #    hostpkg 包（约 6 分钟），因该目录不在缓存里。
+      # 4) toolchain：key 未精确命中就整层清掉冷编（AUTOREBUILD 对它无效，同 v3）。
+      # 5) FW_FP 补齐：v3 清单漏了 include/package*.mk、kernel*.mk、顶层 Makefile、config/*.in、
+      #    scripts/config.*、timestamp.pl 等；v4 改为哈希整个 include/**、scripts/config、
+      #    Makefile、rules.mk、Config-build/devel/kernel.in、config.{guess,sub,rpath}、timestamp.pl。
+      # 6) Prune 同时删除历史 sha / v1~v3 旧 key，释放已被旧快照占掉的配额。
+      # 7) pkgbuild 仍不整体缓存（旧方案实测压缩后 16.1GB，远超 10GB 配额）；
+      #    先由 Cache size diagnostics 的 du 实测目标层各目录大小，再定 v5 分层策略。
       - name: Compute cache fingerprints
         id: fp
         run: |
@@ -124,32 +122,23 @@ jobs:
                       if os.path.isfile(p) and not os.path.islink(p):
                           add_file(h, p.replace(os.sep, '/'))
 
-          # FW_FP: 决定 host tools / toolchain 编译方式与默认参数、且不在 tools/** 或 toolchain/** 里的构建框架
+          # FW_FP: 构建框架（v4 补齐 v3 遗漏项，改为整树哈希 include/** 与 scripts/config、
+          # 顶层 Makefile 与全部 config/Config-*.in、config.guess/sub/rpath、timestamp.pl）
           FW_FILES = [
-              'rules.mk',
-              'config/Config-build.in',
-              'include/autotools.mk', 'include/cmake.mk', 'include/depends.mk',
-              'include/download.mk', 'include/hardening.mk', 'include/host-build.mk',
-              'include/meson.mk', 'include/prereq.mk', 'include/prereq-build.mk',
-              'include/quilt.mk', 'include/rust-host-build.mk', 'include/shell.sh',
-              'include/subdir.mk', 'include/toolchain-build.mk', 'include/unpack.mk',
-              'include/verbose.mk',
+              'Makefile', 'rules.mk',
+              'config/Config-build.in', 'config/Config-devel.in', 'config/Config-kernel.in',
+              'scripts/config.guess', 'scripts/config.sub', 'scripts/config.rpath',
+              'scripts/timestamp.pl',
           ]
+          FW_TREES = ['include', 'scripts/config']
           h = hashlib.sha256()
           for rel in FW_FILES:
               if os.path.isfile(rel):
                   add_file(h, rel)
+          for top in FW_TREES:
+              if os.path.isdir(top):
+                  add_tree(h, top)
           fw_fp = h.hexdigest()[:24]
-
-          # PKG_FP: 影响 package/feed 里 host 包（staging_dir/hostpkg）编译方式的包框架
-          PKG_FILES = [
-              'include/package.mk', 'include/package-defaults.mk', 'include/package-dumpinfo.mk',
-          ]
-          h = hashlib.sha256()
-          for rel in PKG_FILES:
-              if os.path.isfile(rel):
-                  add_file(h, rel)
-          pkg_fp = h.hexdigest()[:24]
 
           h = hashlib.sha256(); add_tree(h, 'tools')
           tools_fp = h.hexdigest()[:24]
@@ -157,7 +146,7 @@ jobs:
           h = hashlib.sha256(); add_tree(h, 'toolchain')
           tc_fp = h.hexdigest()[:24]
 
-          host_fp = hashlib.sha256(f'host\n{fw_fp}\n{tools_fp}\n{pkg_fp}'.encode()).hexdigest()[:24]
+          host_fp = hashlib.sha256(f'host\n{fw_fp}\n{tools_fp}'.encode()).hexdigest()[:24]
           tc_key_fp = hashlib.sha256(f'tc\n{fw_fp}\n{tc_fp}'.encode()).hexdigest()[:24]
 
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
@@ -170,15 +159,15 @@ jobs:
       # 框架指纹探针（几字节文件，记录上次成功构建所用的 FW_FP）。key 由 FW_FP 决定：
       # - 精确命中：框架未变，`.ci-meta/fw_fp` 与当前相等 → 可增量复用 host/toolchain；
       # - 前缀回退到旧探针或缺失：框架变化（或首次建缓存）→ 清掉 host + toolchain 冷编。
-      # 新的 FW_FP 等编译成功后才写入（Write cache fingerprint metadata），中途失败不会提前落盘。
+      # 新的 FW_FP 等编译成功后且属 main 分支才写入（Write cache fingerprint metadata）。
       - name: Restore framework probe
         id: probe
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: .ci-meta
-          key: fwprobe-rtl9617c-v3-${{ steps.fp.outputs.fw_fp }}
+          key: fwprobe-rtl9617c-v4-${{ steps.fp.outputs.fw_fp }}
           restore-keys: |
-            fwprobe-rtl9617c-v3-
+            fwprobe-rtl9617c-v4-
 
       - name: Check framework fingerprint
         id: fwcheck
@@ -196,55 +185,58 @@ jobs:
 
       # ccache 验证：rules.mk 强制 export CCACHE_DIR=$(TOPDIR)/.ccache，会覆盖 workflow env；
       # 缓存路径必须是 .ccache（相对 GITHUB_WORKSPACE=TOPDIR），与 make 实际写入目录一致。
-      - name: Cache ccache
-        uses: actions/cache@v5
+      - name: Restore ccache
+        id: ccache_cache
+        uses: actions/cache/restore@v5
         with:
           path: .ccache
-          key: ccache-rtl9617c-${{ steps.cacheweek.outputs.week }}
+          key: ccache-rtl9617c-v4-${{ github.run_id }}
           restore-keys: |
-            ccache-rtl9617c-
+            ccache-rtl9617c-v4-
 
-      - name: Cache toolchain
+      - name: Restore toolchain
         id: tc_cache
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             staging_dir/toolchain-*
             build_dir/toolchain-*
-          key: toolchain-rtl9617c-v3-${{ steps.fp.outputs.tc_fp }}
+          key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}
           restore-keys: |
-            toolchain-rtl9617c-v3-
+            toolchain-rtl9617c-v4-
 
-      - name: Cache host tools
+      - name: Restore host tools
         id: host_cache
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             staging_dir/host
             staging_dir/hostpkg
             build_dir/host
-          key: host-rtl9617c-v3-${{ steps.fp.outputs.host_fp }}
+            build_dir/hostpkg
+          key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}
           restore-keys: |
-            host-rtl9617c-v3-
+            host-rtl9617c-v4-
 
-      # Go 构建缓存（xray/sing-box/mosdns/usque 等编译大户；go.mk 默认放 tmp/go-build，
-      # 且 golang-build.sh 的 cache_cleanup 只改权限不删缓存，整个构建期持久有效）
-      - name: Cache Go build cache
-        uses: actions/cache@v5
+      # Go 构建缓存（go.mk 默认放 tmp/go-build；golang-build.sh 只改权限不删缓存）
+      - name: Restore Go build cache
+        id: gocache_cache
+        uses: actions/cache/restore@v5
         with:
           path: tmp/go-build
-          key: gobuild-rtl9617c-${{ steps.cacheweek.outputs.week }}
+          key: gobuild-rtl9617c-v4-${{ github.run_id }}
           restore-keys: |
-            gobuild-rtl9617c-
+            gobuild-rtl9617c-v4-
 
-      # Go module 下载缓存（dl/go-mod-cache），避免每次重新拉取全部 Go 依赖
-      - name: Cache Go modules
-        uses: actions/cache@v5
+      # Go module 下载缓存（dl/go-mod-cache）
+      - name: Restore Go modules
+        id: gomod_cache
+        uses: actions/cache/restore@v5
         with:
           path: dl/go-mod-cache
-          key: gomod-rtl9617c-${{ steps.cacheweek.outputs.week }}
+          key: gomod-rtl9617c-v4-${{ github.run_id }}
           restore-keys: |
-            gomod-rtl9617c-
+            gomod-rtl9617c-v4-
 
       # 分层失效判定：cache-hit 仅精确命中为 'true'，前缀回退命中为 'false'。
       # - FW 变 → host 与 toolchain 缓存内容都与新框架不匹配，前缀还原的旧快照必须删掉冷编；
@@ -431,11 +423,11 @@ jobs:
             echo "  installed stamps: $n files"
           }
           echo "=== refresh restored build stamps: prepared -> configured -> built -> installed ==="
-          touch_named '.prepared*' build_dir/host build_dir/toolchain-*
+          touch_named '.prepared*' build_dir/host build_dir/hostpkg build_dir/toolchain-*
           sleep 1
-          touch_named '.configured' build_dir/host build_dir/toolchain-*
+          touch_named '.configured' build_dir/host build_dir/hostpkg build_dir/toolchain-*
           sleep 1
-          touch_named '.built' build_dir/host build_dir/toolchain-*
+          touch_named '.built' build_dir/host build_dir/hostpkg build_dir/toolchain-*
           sleep 1
           touch_stamp_dirs
 
@@ -464,13 +456,75 @@ jobs:
           echo "=== ccache AFTER ==="
           ccache -s || true
 
-      # 编译成功后才把当前 FW_FP 写入探针文件：缓存 post-save 时随 `.ci-meta` 落盘；
-      # 若编译失败本步不执行，探针保持旧值/不存在，下次仍判定框架变化而重建（避免半成品误命中）。
-      - name: Write cache fingerprint metadata
+      # 缓存容量诊断（仅打印日志，不参与后续步骤）：为下一轮决定 target 层缓存取舍提供 du 实测。
+      - name: Cache size diagnostics
         if: success()
+        run: |
+          echo "=== disk usage diagnostics (for cache sizing) ==="
+          du -sh .ccache tmp/go-build dl/go-mod-cache dl bin 2>/dev/null || true
+          echo "--- build_dir / staging_dir ---"
+          du -sh build_dir/* staging_dir/* 2>/dev/null | sort -h | tail -30 || true
+          echo "--- build_dir/target entries (top 25) ---"
+          du -sh build_dir/target-*/* 2>/dev/null | sort -h | tail -25 || true
+          echo "--- staging_dir/target entries (top 15) ---"
+          du -sh staging_dir/target-*/* 2>/dev/null | sort -h | tail -15 || true
+
+      # 编译成功后才写入当前 FW_FP（仅 main）：缓存 save 步随 `.ci-meta` 落盘；
+      # 失败/取消不写入、不保存任何缓存，避免半成品污染下次构建。
+      - name: Write cache fingerprint metadata
+        if: success() && github.ref == 'refs/heads/main'
         run: |
           mkdir -p .ci-meta
           printf '%s\n' "${{ steps.fp.outputs.fw_fp }}" > .ci-meta/fw_fp
+
+      # ===== 仅 main 分支、编译成功后保存缓存（save 与 restore 分离，tag/手动构建不写副本）=====
+      - name: Save framework probe
+        if: success() && github.ref == 'refs/heads/main' && steps.probe.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: .ci-meta
+          key: fwprobe-rtl9617c-v4-${{ steps.fp.outputs.fw_fp }}
+
+      - name: Save toolchain
+        if: success() && github.ref == 'refs/heads/main' && steps.tc_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            staging_dir/toolchain-*
+            build_dir/toolchain-*
+          key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}
+
+      - name: Save host tools
+        if: success() && github.ref == 'refs/heads/main' && steps.host_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/hostpkg
+            build_dir/host
+            build_dir/hostpkg
+          key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}
+
+      - name: Save ccache
+        if: success() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: .ccache
+          key: ccache-rtl9617c-v4-${{ github.run_id }}
+
+      - name: Save Go build cache
+        if: success() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: tmp/go-build
+          key: gobuild-rtl9617c-v4-${{ github.run_id }}
+
+      - name: Save Go modules
+        if: success() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: dl/go-mod-cache
+          key: gomod-rtl9617c-v4-${{ github.run_id }}
 
       - name: Upload build logs on failure
         if: failure()
@@ -517,9 +571,11 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      # 清理动态缓存的旧快照：每个前缀只保留最新 2 份（本次的新 key 在其 post-save 时才写入，
-      # 这里保留现有最新 2 份，下一轮再剪掉更旧的），避免旧快照无限累积挤占 10GB 配额。
-      - name: Prune old dynamic cache entries
+      # 清理旧缓存：保留 v4 各族有限快照，并删除历史 sha / v1~v3 旧 key 释放 10GB 配额。
+      # - 静态层（toolchain/host/fwprobe）：最多保留最新 2 份（本轮新 key 已在 save 步写入）；
+      # - 滚动层（ccache/gobuild/gomod）：仅保留最新 1 份（本轮 <run_id> 快照）；本轮保存失败
+      #   时跳过该族，不动上一份可用快照。
+      - name: Prune old cache entries
         if: success()
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -527,43 +583,64 @@ jobs:
           python3 - <<'PY'
           import json, os, urllib.request
 
-          def api(path, method='GET'):
-              repo = os.environ['GITHUB_REPOSITORY']
-              req = urllib.request.Request(
+          FAMILIES = {
+              'toolchain-rtl9617c-v4-': 2,
+              'host-rtl9617c-v4-': 2,
+              'fwprobe-rtl9617c-v4-': 2,
+              'ccache-rtl9617c-v4-': 1,
+              'gobuild-rtl9617c-v4-': 1,
+              'gomod-rtl9617c-v4-': 1,
+          }
+          V4_PREFIXES = tuple(FAMILIES.keys())
+          LEGACY_FAMILIES = (
+              'toolchain-rtl9617c-', 'host-rtl9617c-', 'fwprobe-rtl9617c-',
+              'ccache-rtl9617c-', 'gobuild-rtl9617c-', 'gomod-rtl9617c-',
+          )
+
+          def req(path, method='GET'):
+              r = urllib.request.Request(
                   f'https://api.github.com{path}', method=method,
                   headers={'Authorization': f"Bearer {os.environ['GITHUB_TOKEN']}",
                            'Accept': 'application/vnd.github+json',
                            'X-GitHub-Api-Version': '2022-11-28',
                            'User-Agent': 'cache-prune'})
-              with urllib.request.urlopen(req, timeout=30) as r:
+              with urllib.request.urlopen(r, timeout=30) as resp:
                   if method == 'DELETE':
                       return None
-                  return json.load(r)
+                  return json.load(resp)
+
+          def delete(repo, c):
+              try:
+                  req(f"/repos/{repo}/actions/caches/{c['id']}", 'DELETE')
+                  print(f"deleted {c['key']} (id={c['id']}, {c.get('size_in_bytes', 0)/1048576:.0f}MB)")
+              except Exception as e:
+                  print(f"warn: delete {c['key']} failed: {e}")
 
           def prune():
               repo = os.environ['GITHUB_REPOSITORY']
-              keep = {
-                  'toolchain-rtl9617c-v3-': 2,
-                  'host-rtl9617c-v3-': 2,
-                  'fwprobe-rtl9617c-v3-': 2,
-              }
               caches, page = [], 1
               while True:
-                  d = api(f'/repos/{repo}/actions/caches?per_page=100&page={page}')
+                  d = req(f'/repos/{repo}/actions/caches?per_page=100&page={page}')
                   items = d.get('actions_caches', [])
                   caches.extend(items)
                   if len(items) < 100:
                       break
                   page += 1
-              for prefix, n in keep.items():
+              run_id = os.environ.get('GITHUB_RUN_ID', '')
+              # 1) 历史非 v4 key（sha/v1/v2/v3 快照）
+              for c in caches:
+                  key = c.get('key', '')
+                  if any(key.startswith(p) for p in LEGACY_FAMILIES) and not key.startswith(V4_PREFIXES):
+                      delete(repo, c)
+              # 2) v4 各族限量
+              for prefix, keep in FAMILIES.items():
                   group = sorted((c for c in caches if c.get('key', '').startswith(prefix)),
                                  key=lambda c: c.get('created_at', ''), reverse=True)
-                  for c in group[n:]:
-                      try:
-                          api(f"/repos/{repo}/actions/caches/{c['id']}", 'DELETE')
-                          print(f"pruned {c['key']} (id={c['id']})")
-                      except Exception as e:
-                          print(f"warn: prune {c['key']} failed: {e}")
+                  if keep == 1 and run_id and not any(c['key'].endswith(f'-{run_id}') for c in group):
+                      print(f"skip prune {prefix}: no snapshot from run {run_id}")
+                      continue
+                  for c in group[keep:]:
+                      delete(repo, c)
               print(f"cache prune done (listed={len(caches)})")
 
           try:
@@ -571,6 +648,7 @@ jobs:
           except Exception as e:
               print(f"warn: cache prune skipped: {e}")
           PY
+
 
   release:
     name: Publish Release
