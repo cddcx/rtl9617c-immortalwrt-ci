@@ -5,7 +5,9 @@ name: Sync Upstream
 #    （完整编译并发布以日期 YYMMDD 为版本号的正式 Release）
 # 2) dev：GitHub schedule 只在默认分支 (main) 生效，dev 自身工作流的 cron 不会运行，
 #    因此由本工作流统一完成：main 推送后再把 main 合并进 dev（源码树与 main 保持一致，
-#    仅保留 dev 自己的差异）并推送；dev 只同步代码、不自动编译（需手动 dispatch）。
+#    仅保留 dev 自己的差异）并推送；dev 构建不在此时立刻触发，而是等 main 的
+#    Build Firmware Release 成功结束后由 workflow_run 工作流 Dev Build After Main
+#    自动 dispatch（此时 main 刚保存最新 ccache 等缓存，dev 只读还原命中率最高）。
 #
 # 冲突自动处理（main 合上游）：
 #   - .github/workflows/*  → 保留本仓库版本（含自定义包配置）
@@ -169,7 +171,7 @@ jobs:
           echo "dev synced: ${{ steps.sync_dev.outputs.dev_synced }}"
 
       - name: Report dev merge conflicts
-        if: steps.sync_dev.outputs.dev_synced == 'conflict'
+        if: ${{ !cancelled() && steps.sync_dev.outputs.dev_synced == 'conflict' }}
         run: |
           echo "::error::dev 同步 main 存在非自定义文件冲突，自动合并失败。请手动处理："
           echo "::error::git fetch origin && git checkout dev && git merge origin/main"
