@@ -1,12 +1,18 @@
 name: Sync Upstream
 
-# 每天自动同步上游 crysister/rtl9617c-immortalwrt master 到本仓库。
-# 合并推送 main 后会自动触发 Build Firmware Release 工作流：
-# 完整编译并发布以日期（YYMMDD）为版本号的正式 Release。
+# 每天自动同步上游 crysister/rtl9617c-immortalwrt master 到本仓库 main 与 dev 两个分支。
+# 1) main：合并上游 → 冲突自动处理 → 推送 → 自动 dispatch 触发 Build Firmware Release
+#    （完整编译并发布以日期 YYMMDD 为版本号的正式 Release）
+# 2) dev：GitHub schedule 只在默认分支 (main) 生效，dev 自身工作流的 cron 不会运行，
+#    因此由本工作流统一完成：main 推送后再把 main 合并进 dev（源码树与 main 保持一致，
+#    仅保留 dev 自己的差异）并推送；dev 只同步代码、不自动编译（需手动 dispatch）。
 #
-# 本仓库自定义内容（上游没有或需覆盖）在合并冲突时自动处理：
-#   - .github/workflows/*  → 一律保留本仓库版本（含自定义包配置）
+# 冲突自动处理（main 合上游）：
+#   - .github/workflows/*  → 保留本仓库版本（含自定义包配置）
 #   - feeds.conf.default   → 采用上游版本后重新追加自定义 feed（maofan/usque）
+# 冲突自动处理（dev 合 main）：
+#   - .github/workflows/*  → 保留 dev 版本（极简包集 / 全 8 设备 / 只读 main 缓存）
+#   - feeds.conf.default   → 取上游基线（去掉 main 追加的 maofan/usque 行与注释）
 # 其余文件冲突 → 放弃合并并报错，等待手动处理。
 on:
   schedule:
@@ -102,10 +108,79 @@ jobs:
           git push origin main
           echo "synced: ${{ steps.merge.outputs.merged }}"
 
+      # ===== dev 分支同步（极简版）=====
+      # GitHub schedule 只在默认分支 (main) 按 cron 运行，dev 分支里的 schedule 不会触发；
+      # 这里统一把刚同步好的 main 合并进 dev（dev 源码树与 main 一致，仅保留自身差异）。
+      - name: Sync dev with main
+        id: sync_dev
+        run: |
+          git fetch origin dev
+          git checkout -B dev origin/dev
+          if git merge-base --is-ancestor main dev; then
+            echo "dev already contains main, nothing to sync"
+            echo "dev_synced=noop" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          MERGE_RC=0
+          git merge --no-edit main || MERGE_RC=$?
+          if [ "$MERGE_RC" -ne 0 ]; then
+            CONFLICTS=$(git diff --name-only --diff-filter=U)
+            echo "dev conflicted files:"
+            echo "$CONFLICTS"
+            AUTO_RESOLVE=1
+            for f in $CONFLICTS; do
+              case "$f" in
+                # dev 专属工作流配置（极简包集 / 全 8 设备 / 只读 main 缓存）：保留 dev 版本
+                .github/workflows/*)
+                  git checkout --ours -- "$f" 2>/dev/null || true ;;
+                feeds.conf.default)
+                  : ;;  # 下面统一归一化为上游基线
+                *)
+                  AUTO_RESOLVE=0 ;;
+              esac
+            done
+            if [ "$AUTO_RESOLVE" != "1" ]; then
+              git merge --abort
+              echo "dev_synced=conflict" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          # dev 无自定义 feed：始终取 main 的 feeds.conf.default 去掉 maofan/usque 追加块（与上游基线一致）。
+          # 注意 git 会把 feeds.conf.default 自动合并成功并悄悄带上 maofan/usque 行，因此必须无条件归一化。
+          git show main:feeds.conf.default \
+            | grep -vE '^src-git (maofan|usque) |^#.*(猫点饭|MaoFan|usque)' > feeds.conf.default
+          git add feeds.conf.default
+          if [ "$MERGE_RC" -ne 0 ]; then
+            git add -A
+            git commit --no-edit
+            echo "dev_synced=auto" >> "$GITHUB_OUTPUT"
+          else
+            if [ -n "$(git status --porcelain)" ]; then
+              git add -A
+              git commit --amend --no-edit
+            fi
+            echo "dev_synced=clean" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push synced dev
+        if: steps.sync_dev.outputs.dev_synced == 'clean' || steps.sync_dev.outputs.dev_synced == 'auto'
+        run: |
+          git push origin dev
+          echo "dev synced: ${{ steps.sync_dev.outputs.dev_synced }}"
+
+      - name: Report dev merge conflicts
+        if: steps.sync_dev.outputs.dev_synced == 'conflict'
+        run: |
+          echo "::error::dev 同步 main 存在非自定义文件冲突，自动合并失败。请手动处理："
+          echo "::error::git fetch origin && git checkout dev && git merge origin/main"
+          exit 1
+
       # GITHUB_TOKEN 的 push 事件不会触发其他 workflow（GitHub 防递归机制），
       # 因此这里必须显式用 workflow_dispatch API 触发构建——该事件是防递归的例外，可以生效
+      # （push dev 同样不会触发 dev 构建；dev 只同步代码，需要时在 Actions 页手动 dispatch）
       - name: Trigger firmware build
-        if: steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto'
+        # dev 同步步骤即使异常也不影响已更新 main 的正式构建触发
+        if: ${{ !cancelled() && (steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto') }}
         run: |
           sleep 10
           # 注意：不能用 curl -f —— 遇 4xx 时 -w '%{http_code}' 会输出 000，掩盖真实状态码；
