@@ -193,6 +193,8 @@ jobs:
           key: ccache-rtl9617c-v4-${{ github.run_id }}
           restore-keys: |
             ccache-rtl9617c-v4-
+            # 过渡期回退：首轮 v4 还没有 v4 快照时复用旧快照（成功后被 Prune 清理）
+            ccache-rtl9617c-
 
       - name: Restore toolchain
         id: tc_cache
@@ -227,6 +229,8 @@ jobs:
           key: gobuild-rtl9617c-v4-${{ github.run_id }}
           restore-keys: |
             gobuild-rtl9617c-v4-
+            # 诊断期回退：复用现有 gobuild 快照来验证还原是否真正生效
+            gobuild-rtl9617c-
 
       # Go module 下载缓存（dl/go-mod-cache）
       - name: Restore Go modules
@@ -237,6 +241,28 @@ jobs:
           key: gomod-rtl9617c-v4-${{ github.run_id }}
           restore-keys: |
             gomod-rtl9617c-v4-
+            # 诊断期回退：复用现有 gomod 快照
+            gomod-rtl9617c-
+
+      # ===== P0 诊断：Go 缓存还原后/编译前的基线 =====
+      # 仅打印日志，不影响后续步骤。重点看编译后是否有新写入（文件数/mtime/du 变化），
+      # 若 tmp/go-build 既没被读也没被写 → GOCACHE 未指向该目录或工具 ID 不一致。
+      - name: Go cache diagnostics (before compile)
+        run: |
+          set +e
+          date +%s > /tmp/go_diag_start
+          echo "=== Go cache BEFORE compile ==="
+          for d in tmp/go-build dl/go-mod-cache; do
+            if [ -d "$d" ]; then
+              echo "$d: du=$(du -sh "$d" | cut -f1) files=$(find "$d" -type f | wc -l)"
+              echo "  newest: $(find "$d" -type f -printf '%TY-%Tm-%Td %TH:%TM:%TS %p\n' 2>/dev/null | sort | tail -1)"
+            else
+              echo "$d: MISSING"
+            fi
+          done
+          echo "matched keys: gobuild=${{ steps.gocache_cache.outputs.cache-matched-key }}"
+          echo "matched keys: gomod=${{ steps.gomod_cache.outputs.cache-matched-key }}"
+          echo "cache-hit outputs: gobuild=${{ steps.gocache_cache.outputs.cache-hit }} gomod=${{ steps.gomod_cache.outputs.cache-hit }}"
 
       # 分层失效判定：cache-hit 仅精确命中为 'true'，前缀回退命中为 'false'。
       # - FW 变 → host 与 toolchain 缓存内容都与新框架不匹配，前缀还原的旧快照必须删掉冷编；
@@ -394,6 +420,24 @@ jobs:
           make defconfig
           grep -E "CONFIG_TARGET_|CONFIG_PACKAGE_(luci|mosdns|smartdns|v2ray)" .config | head -30
 
+      # ===== P0 诊断：编译前探测 Go 实际使用的缓存目录 =====
+      - name: Probe Go cache paths (diagnostic)
+        run: |
+          set +e
+          echo "=== .config Go cache related ==="
+          grep -E 'GOLANG_BUILD_CACHE_DIR|GOLANG_MOD_CACHE|GOLANG_VERSION' .config || true
+          echo "=== expected defaults ==="
+          echo "TOPDIR=$PWD"
+          echo "expected GOCACHE=$PWD/tmp/go-build"
+          echo "expected GOMODCACHE=$PWD/dl/go-mod-cache"
+          echo "=== make -pn variable dump ==="
+          timeout 180 make -pn package/feeds/packages/net/sing-box/compile 2>/dev/null \
+            | grep -E '^(GO_BUILD_CACHE_DIR|GO_MOD_CACHE_DIR|GO_PKG_BUILD_DIR|TMP_DIR|DL_DIR)[[:space:]]*[:?+]?=' \
+            | sort -u | head -12 || true
+          echo "=== make -n dry-run env probe ==="
+          timeout 180 make -n package/feeds/packages/net/sing-box/compile V=s 2>/dev/null \
+            | grep -oE '(GOCACHE|GOMODCACHE)=[^ "\\]+' | sort -u | head -10 || true
+
       # 还原缓存里的构建戳保持 main 构建时的相对顺序；再按依赖顺序把它们逐层刷新为当前时间
       # （prepared → configured → built → installed，每层 sleep 1 保证严格递增），确保 stamp
       # 比源码与下层 stamp 都新：缓存解包即便 mtime 有并列/丢失也不会误判，make 直接跳过
@@ -455,6 +499,34 @@ jobs:
           make -j1 V=s 2>&1 | tee build.log
           echo "=== ccache AFTER ==="
           ccache -s || true
+
+      # ===== P0 诊断：编译后检查 Go 缓存是否真的被读写 =====
+      - name: Go cache diagnostics (after compile)
+        if: success()
+        run: |
+          set +e
+          START=$(cat /tmp/go_diag_start 2>/dev/null)
+          echo "=== Go cache AFTER compile (build_start=$START) ==="
+          for d in tmp/go-build dl/go-mod-cache; do
+            if [ -d "$d" ]; then
+              echo "$d: du=$(du -sh "$d" | cut -f1) files=$(find "$d" -type f | wc -l)"
+              if [ -n "$START" ]; then
+                echo "  files written during build: $(find "$d" -type f -newermt "@$START" 2>/dev/null | wc -l)"
+              fi
+              echo "  newest: $(find "$d" -type f -printf '%TY-%Tm-%Td %TH:%TM:%TS %p\n' 2>/dev/null | sort | tail -1)"
+            else
+              echo "$d: MISSING"
+            fi
+          done
+          echo "--- tmp/go-build top-level (first 15) ---"
+          ls -la tmp/go-build 2>/dev/null | head -15 || true
+          echo "--- hostpkg Go tool ---"
+          ls -d staging_dir/hostpkg/lib/go-* 2>/dev/null || true
+          for g in staging_dir/hostpkg/lib/go-*/bin/go; do [ -x "$g" ] && "$g" version; done 2>/dev/null || true
+          echo "--- sing-box dirs ---"
+          ls -d build_dir/target-*/sing-box* 2>/dev/null || true
+          echo "--- heavy Go package markers in build.log ---"
+          grep -nE "make\[3\] -C feeds/(packages/net/(sing-box|shadowsocks-rust)|usque/usque) compile" build.log 2>/dev/null | head -10 || true
 
       # 缓存容量诊断（仅打印日志，不参与后续步骤）：为下一轮决定 target 层缓存取舍提供 du 实测。
       - name: Cache size diagnostics
