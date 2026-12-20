@@ -276,7 +276,7 @@ jobs:
           echo "  host matched key: ${{ steps.host_cache.outputs.cache-matched-key }}"
           if [ "${{ steps.fwcheck.outputs.fw_changed }}" = "true" ]; then
             echo "==> framework changed: clear host tools + toolchain for a cold rebuild"
-            rm -rf build_dir/host staging_dir/host staging_dir/hostpkg build_dir/toolchain-* staging_dir/toolchain-*
+            rm -rf build_dir/host build_dir/hostpkg staging_dir/host staging_dir/hostpkg build_dir/toolchain-* staging_dir/toolchain-*
           elif [ "${{ steps.tc_cache.outputs.cache-hit }}" != "true" ]; then
             echo "==> toolchain cache miss: clear toolchain layers for a cold rebuild (host cache kept)"
             rm -rf build_dir/toolchain-* staging_dir/toolchain-*
@@ -667,7 +667,7 @@ jobs:
       # - 滚动层（ccache/gobuild/gomod）：仅保留最新 1 份（本轮 <run_id> 快照）；本轮保存失败
       #   时跳过该族，不动上一份可用快照。
       - name: Prune old cache entries
-        if: success()
+        if: success() && github.ref == 'refs/heads/main'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
