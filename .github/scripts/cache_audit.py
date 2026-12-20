@@ -487,6 +487,13 @@ class WorkflowAudit:
         a.check(ver_step.get('id') == 'pkgverify', 'verify step id is pkgverify')
         a.check('ready=true' in ver_step['run'] and 'ready=false' in ver_step['run'],
                 'verify step reports readiness as step output')
+        ver_run = ver_step['run']
+        for tok in ('complete_dir()', '.prepared*', '.configured*', '.built', '.pkgdir', '*.installed'):
+            a.check(tok in ref_run and tok in ver_run,
+                    f'refresh and verify share completeness token {tok!r}')
+        for pkg in ('libcronet', 'sing-box', 'sing-box-tiny'):
+            a.check(f'check_selected \'{pkg}\'' in ref_run and f'check_selected \'{pkg}\'' in ver_run,
+                    f'refresh and verify both require selected package {pkg!r} to be present and complete')
 
         # Readable scripts for behaviour simulations
         self.scripts = {
@@ -496,6 +503,7 @@ class WorkflowAudit:
             'invalidate': self.step('Invalidate stale cache layers')['run'],
             'refresh_pkg': ref_run,
             'refresh_build': self.step('Refresh restored build stamps')['run'],
+            'verify_pkg': ver_step['run'],
             'prune': prune_py,
         }
 
@@ -606,6 +614,18 @@ def sim_package_key(a: Auditor, code: str, parent: str) -> None:
     write_file(os.path.join(root, 'feeds/packages/net/sing-box/.git'), 'gitdir: /nowhere\n')
     a.check(run_pkg_key(script, root)['pkg_fp'] == k0, '.git metadata file is ignored')
     os.remove(os.path.join(root, 'feeds/packages/net/sing-box/.git'))
+
+    # File permission bits (executable bit) are part of the fingerprint (POSIX only)
+    if os.name == 'posix':
+        mk = os.path.join(root, 'feeds/packages/net/sing-box/Makefile')
+        orig_mode = os.stat(mk).st_mode & 0o777
+        os.chmod(mk, orig_mode | 0o111)
+        k_mode = run_pkg_key(script, root)['pkg_fp']
+        a.check(k_mode != k0, 'executable-bit change on a package source file changes key')
+        os.chmod(mk, orig_mode)
+        a.check(run_pkg_key(script, root)['pkg_fp'] == k0, 'restoring permission bits restores key')
+    else:
+        a.skip('executable-bit hashing test', 'POSIX only')
 
     # Local package/ override trees
     write_file(os.path.join(root, 'package/other-app/Makefile'), 'x\n')
@@ -828,7 +848,7 @@ def sim_invalidate(a: Auditor, script: str, parent: str) -> None:
     a.check(all(res.values()), 'all-hit keeps every cache layer', str(res))
 
 
-def make_pkg_build_fixture(root: str) -> None:
+def make_pkg_build_fixture(root: str, select: str = 'both') -> None:
     ldir = os.path.join(root, 'build_dir/target-aarch64_cortex-a53_musl/libcronet-150.0.7871.63~72a06c9f')
     sdir = os.path.join(root, 'build_dir/target-aarch64_cortex-a53_musl/sing-box-full/sing-box-1.14.9')
     write_file(os.path.join(ldir, 'src/docs/README'), 'src\n')
@@ -843,6 +863,12 @@ def make_pkg_build_fixture(root: str) -> None:
     write_file(os.path.join(sdir, '.pkgdir/sing-box.installed'), '')
     for f in ('.prepared_def_0', '.configured_abc', '.built'):
         write_file(os.path.join(sdir, f), '')
+    cfg = ''
+    if select in ('both', 'libcronet'):
+        cfg += 'CONFIG_PACKAGE_libcronet=y\n'
+    if select in ('both', 'sing-box'):
+        cfg += 'CONFIG_PACKAGE_sing-box=y\n'
+    write_file(os.path.join(root, '.config'), cfg)
     # external symlink target must never be touched
     write_file(os.path.join(root, 'external_target.txt'), 'outside\n')
     os.utime(os.path.join(root, 'external_target.txt'), (1_700_000_000, 1_700_000_000))
@@ -919,17 +945,133 @@ def sim_refresh_pkg(a: Auditor, code: str, parent: str) -> None:
     a.check(not os.path.exists(ldir2), 'incomplete package directory is removed for clean rebuild')
     sdir2 = os.path.join(root2, 'build_dir/target-aarch64_cortex-a53_musl/sing-box-full/sing-box-1.14.9')
     a.check(os.path.isdir(sdir2), 'complete sibling package directory is kept')
-    a.check('no .built stamp under' in r2.stdout, 'incomplete snapshot logs a warning')
+    a.check('incomplete package cache dir' in r2.stdout, 'incomplete snapshot logs a warning')
+
+    # --- completeness requires .pkgdir/*.installed (same predicate as verify) ---
+    root4 = os.path.join(parent, 'refpkg_nopkgdir')
+    make_pkg_build_fixture(root4)
+    ldir4 = os.path.join(root4, 'build_dir/target-aarch64_cortex-a53_musl/libcronet-150.0.7871.63~72a06c9f')
+    os.remove(os.path.join(ldir4, '.pkgdir/libcronet.installed'))
+    out4 = os.path.join(root4, 'gh_out.txt')
+    r4 = run_bash(code, root4, {'GITHUB_OUTPUT': out4, 'PKG_FP': 'testfp'})
+    a.check(r4.returncode == 0 and parse_github_output(out4).get('incomplete') == 'true',
+            'missing .pkgdir/*.installed marks snapshot incomplete', str(parse_github_output(out4)))
+    a.check(not os.path.exists(ldir4), 'dir missing .pkgdir/*.installed is removed')
+
+    # --- completeness requires .prepared* / .configured* stamps ---
+    root5 = os.path.join(parent, 'refpkg_noprep')
+    make_pkg_build_fixture(root5)
+    ldir5 = os.path.join(root5, 'build_dir/target-aarch64_cortex-a53_musl/libcronet-150.0.7871.63~72a06c9f')
+    os.remove(os.path.join(ldir5, '.prepared_abc_0'))
+    out5 = os.path.join(root5, 'gh_out.txt')
+    r5 = run_bash(code, root5, {'GITHUB_OUTPUT': out5, 'PKG_FP': 'testfp'})
+    a.check(r5.returncode == 0 and parse_github_output(out5).get('incomplete') == 'true',
+            'missing .prepared* stamp marks snapshot incomplete', str(parse_github_output(out5)))
+    a.check(not os.path.exists(ldir5), 'dir missing .prepared* stamp is removed')
+
+    root5b = os.path.join(parent, 'refpkg_noconf')
+    make_pkg_build_fixture(root5b)
+    ldir5b = os.path.join(root5b, 'build_dir/target-aarch64_cortex-a53_musl/libcronet-150.0.7871.63~72a06c9f')
+    os.remove(os.path.join(ldir5b, '.configured_xyz'))
+    out5b = os.path.join(root5b, 'gh_out.txt')
+    r5b = run_bash(code, root5b, {'GITHUB_OUTPUT': out5b, 'PKG_FP': 'testfp'})
+    a.check(r5b.returncode == 0 and parse_github_output(out5b).get('incomplete') == 'true',
+            'missing .configured* stamp marks snapshot incomplete', str(parse_github_output(out5b)))
+    a.check(not os.path.exists(ldir5b), 'dir missing .configured* stamp is removed')
+
+    # --- selected package missing from restored snapshot ---
+    root6 = os.path.join(parent, 'refpkg_missing_sibling')
+    make_pkg_build_fixture(root6)
+    ldir6 = os.path.join(root6, 'build_dir/target-aarch64_cortex-a53_musl/libcronet-150.0.7871.63~72a06c9f')
+    shutil.rmtree(os.path.join(root6, 'build_dir/target-aarch64_cortex-a53_musl/sing-box-full'))
+    out6 = os.path.join(root6, 'gh_out.txt')
+    r6 = run_bash(code, root6, {'GITHUB_OUTPUT': out6, 'PKG_FP': 'testfp'})
+    a.check(r6.returncode == 0 and parse_github_output(out6).get('incomplete') == 'true',
+            'missing selected package in restored snapshot marks incomplete', str(parse_github_output(out6)))
+    a.check(os.path.isdir(ldir6), 'complete sibling dir is kept when selected package is missing')
+    a.check('lacks a complete build dir for selected package sing-box' in r6.stdout,
+            'missing selected package logs a warning')
+
+    # single-package config: only selected package required
+    root7 = os.path.join(parent, 'refpkg_single')
+    make_pkg_build_fixture(root7, select='libcronet')
+    shutil.rmtree(os.path.join(root7, 'build_dir/target-aarch64_cortex-a53_musl/sing-box-full'))
+    out7 = os.path.join(root7, 'gh_out.txt')
+    r7 = run_bash(code, root7, {'GITHUB_OUTPUT': out7, 'PKG_FP': 'testfp'})
+    a.check(r7.returncode == 0 and parse_github_output(out7).get('incomplete') == 'false',
+            'unselected package absence does not mark snapshot incomplete', str(parse_github_output(out7)))
 
     # --- cache hit with nothing restored ---
     root3 = os.path.join(parent, 'refpkg_empty')
     os.makedirs(root3, exist_ok=True)
+    write_file(os.path.join(root3, '.config'), 'CONFIG_PACKAGE_libcronet=y\nCONFIG_PACKAGE_sing-box=y\n')
     out3 = os.path.join(root3, 'gh_out.txt')
     r3 = run_bash(code, root3, {'GITHUB_OUTPUT': out3, 'PKG_FP': 'testfp'})
-    a.check(r3.returncode == 0 and 'no complete restored package dirs' in r3.stdout,
+    a.check(r3.returncode == 0 and 'no complete restored package dirs found' in r3.stdout,
             'empty restore logs warning instead of failing')
-    a.check(parse_github_output(out3).get('incomplete') == 'false',
-            'empty restore reports incomplete=false')
+    a.check(parse_github_output(out3).get('incomplete') == 'true',
+            'empty restore is treated as incomplete so the stale key is healed')
+
+
+def sim_verify_pkg(a: Auditor, code: str, parent: str) -> None:
+    a.section('Simulation: verify package build dirs before cache save')
+    script_file = os.path.join(parent, 'verify_pkg.sh')
+    write_file(script_file, code)
+
+    def run_case(name, setup):
+        root = os.path.join(parent, 'verpkg_' + name)
+        os.makedirs(root, exist_ok=True)
+        setup(root)
+        out = os.path.join(root, 'gh_out.txt')
+        r = run_bash(code, root, {'GITHUB_OUTPUT': out})
+        if r.returncode != 0:
+            raise RuntimeError(f'verify script failed: {r.stdout}\n{r.stderr}')
+        return parse_github_output(out).get('ready'), r.stdout
+
+    def both(root):
+        make_pkg_build_fixture(root)
+
+    ready, stdout = run_case('ok', both)
+    a.check(ready == 'true' and 'complete=2 incomplete=0 missing_selected=0' in stdout,
+            'both selected packages complete yields ready=true', stdout.strip()[:300])
+
+    def no_pkgdir(root):
+        both(root)
+        os.remove(os.path.join(root, 'build_dir/target-aarch64_cortex-a53_musl/libcronet-150.0.7871.63~72a06c9f/.pkgdir/libcronet.installed'))
+
+    ready, stdout = run_case('nopkgdir', no_pkgdir)
+    a.check(ready == 'false' and 'incomplete=1' in stdout,
+            'missing .pkgdir/*.installed yields ready=false', stdout.strip()[:300])
+
+    def no_prep(root):
+        both(root)
+        os.remove(os.path.join(root, 'build_dir/target-aarch64_cortex-a53_musl/sing-box-full/sing-box-1.14.9/.prepared_def_0'))
+
+    ready, stdout = run_case('noprep', no_prep)
+    a.check(ready == 'false' and 'incomplete=1' in stdout,
+            'missing .prepared* stamp yields ready=false', stdout.strip()[:300])
+
+    def missing_sibling(root):
+        both(root)
+        shutil.rmtree(os.path.join(root, 'build_dir/target-aarch64_cortex-a53_musl/sing-box-full'))
+
+    ready, stdout = run_case('missing_sibling', missing_sibling)
+    a.check(ready == 'false' and 'missing_selected=1' in stdout,
+            'selected package with no build dir yields ready=false', stdout.strip()[:300])
+
+    def none(root):
+        write_file(os.path.join(root, '.config'), 'CONFIG_PACKAGE_libcronet=y\nCONFIG_PACKAGE_sing-box=y\n')
+
+    ready, stdout = run_case('none', none)
+    a.check(ready == 'false' and 'complete=0' in stdout,
+            'no package dirs yields ready=false', stdout.strip()[:300])
+
+    def single(root):
+        make_pkg_build_fixture(root, select='libcronet')
+        shutil.rmtree(os.path.join(root, 'build_dir/target-aarch64_cortex-a53_musl/sing-box-full'))
+
+    ready, stdout = run_case('single', single)
+    a.check(ready == 'true', 'unselected package absence does not block caching', stdout.strip()[:300])
 
 
 def sim_refresh_build(a: Auditor, script: str, parent: str) -> None:
@@ -1214,6 +1356,7 @@ def main() -> int:
         sim_normalize(audit, wa.scripts['normalize'], parent)
         sim_invalidate(audit, wa.scripts['invalidate'], parent)
         sim_refresh_pkg(audit, wa.scripts['refresh_pkg'], parent)
+        sim_verify_pkg(audit, wa.scripts['verify_pkg'], parent)
         sim_refresh_delete(audit, wa.scripts['refresh_pkg'], parent)
         sim_refresh_build(audit, wa.scripts['refresh_build'], parent)
         sim_prune(audit, wa.scripts['prune'], parent)
