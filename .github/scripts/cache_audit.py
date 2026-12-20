@@ -394,6 +394,29 @@ class WorkflowAudit:
         # Package cache specific gates
         pkg_r = r_by_fam.get(PKG_FAMILY, {})
         pkg_s = s_by_fam.get(PKG_FAMILY, {})
+        for fam in ('fwprobe-rtl9617c-v4-', 'toolchain-rtl9617c-v4-', 'host-rtl9617c-v4-'):
+            rs, ss = r_by_fam.get(fam), s_by_fam.get(fam)
+            if rs and ss:
+                a.check('static_suffix' in str(rs['with'].get('key', ''))
+                        and 'static_suffix' in str(ss['with'].get('key', '')),
+                        f'{fam}: keys include static config suffix')
+        fwchk_run = self.step('Check framework fingerprint')['run']
+        a.check('cfg_changed=true' in fwchk_run and 'cfg_changed=false' in fwchk_run
+                and '.ci-meta/static_cfg' in fwchk_run,
+                'framework check compares static config fingerprint and reports cfg_changed')
+        meta_run = self.step('Write cache fingerprint metadata')['run']
+        a.check('.ci-meta/static_cfg' in meta_run and 'static_cfg_fp' in meta_run,
+                'metadata step records static config fingerprint')
+        fp_py = extract_python_blocks(self.step('Compute cache fingerprints')['run'])[0]
+        a.check(bool(re.search(r"^STATIC_CFG_BASELINE\s*=\s*'[0-9a-f]{12}'", fp_py, re.M)),
+                'static config baseline is a pinned 12-hex fingerprint')
+        a.check('static_cfg_fp' in fp_py and 'static_suffix' in fp_py
+                and 'static_cfg_fp == STATIC_CFG_BASELINE' in fp_py,
+                'fingerprint step maps baseline-matching static cfg to empty suffix')
+        inv_run = self.step('Invalidate stale cache layers')['run']
+        a.check('cfg_changed' in inv_run and 'build_dir/toolchain-*' in inv_run
+                and 'build_dir/host' in inv_run,
+                'invalidate step clears host + toolchain when static config changed')
         a.check('pkg_cache_eligible' in str(pkg_r.get('if', '')),
                 'package restore disabled when fingerprint says ineligible (AUTOREMOVE)',
                 str(pkg_r.get('if')))
@@ -437,7 +460,8 @@ class WorkflowAudit:
             ('Refresh restored build stamps', 'Compile firmware'),
             ('Compile firmware', 'Verify package build dirs before cache save'),
             ('Compile firmware', 'Write cache fingerprint metadata'),
-            ('Verify package build dirs before cache save', 'Save libcronet + sing-box package builds'),
+            ('Verify package build dirs before cache save', 'Drop stale package cache entry before save'),
+            ('Drop stale package cache entry before save', 'Save libcronet + sing-box package builds'),
             ('Write cache fingerprint metadata', 'Save framework probe'),
             ('Save libcronet + sing-box package builds', 'Prune old cache entries'),
             ("Generate per-device config", 'Restore cached libcronet + sing-box builds'),
@@ -497,11 +521,24 @@ class WorkflowAudit:
             a.check(f'check_selected \'{pkg}\'' in ref_run and f'check_selected \'{pkg}\'' in ver_run,
                     f'refresh and verify both require selected package {pkg!r} to be present and complete')
 
+        drop_step = self.step('Drop stale package cache entry before save')
+        drop_run = drop_step['run']
+        a.check(drop_step.get('id') == 'pkgdrop', 'pre-save stale drop step id is pkgdrop')
+        a.check('actions/caches' in drop_run and 'DELETE' in drop_run
+                and 'singboxpkg-rtl9617c-v4-' in drop_run,
+                'pre-save drop step deletes stale package cache entry via caches API')
+        a.check('GITHUB_TOKEN' in str(drop_step.get('env', {})),
+                'pre-save drop step can authenticate against the caches API')
+        a.check(drop_step.get('if') == pkg_s.get('if'),
+                'pre-save drop step shares the exact save condition',
+                f'drop={drop_step.get("if")!r} save={pkg_s.get("if")!r}')
+
         # Readable scripts for behaviour simulations
         self.scripts = {
             'fingerprints': extract_python_blocks(self.step('Compute cache fingerprints')['run'])[0],
             'normalize': extract_python_blocks(self.step('Normalize source timestamps')['run'])[0],
             'pkgkey': pkgfp_py,
+            'drop_pkg': drop_run,
             'invalidate': self.step('Invalidate stale cache layers')['run'],
             'refresh_pkg': ref_run,
             'refresh_build': self.step('Refresh restored build stamps')['run'],
@@ -520,6 +557,11 @@ CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1500_h10_2p5g=y
 CONFIG_ARCH="aarch64"
 CONFIG_ARCH_64BIT=y
 CONFIG_CPU_TYPE="cortex-a53"
+CONFIG_HAS_ATOMIC64=y
+CONFIG_HAS_LUAJIT_ARCH=y
+CONFIG_LIBC="musl"
+CONFIG_LIBCURL_OPENSSL=y
+CONFIG_LIBCURL_HTTP=y
 CONFIG_USE_MUSL=y
 CONFIG_USE_LTO=y
 CONFIG_USE_GC_SECTIONS=y
@@ -556,11 +598,11 @@ def make_pkg_fixture(root: str) -> None:
     write_file(os.path.join(root, '.config'), PKG_CFG_BASE)
 
 
-def run_pkg_key(code_path: str, root: str, fw='fw1', host='h1', tc='tc1'):
+def run_pkg_key(code_path: str, root: str, fw='fw1', host='h1', tc='tc1', scfg='cfg1'):
     out = os.path.join(root, 'gh_output.txt')
     if os.path.exists(out):
         os.remove(out)
-    env = dict(os.environ, FW_FP=fw, HOST_FP=host, TC_FP=tc, GITHUB_OUTPUT=out)
+    env = dict(os.environ, FW_FP=fw, HOST_FP=host, TC_FP=tc, STATIC_CFG_FP=scfg, GITHUB_OUTPUT=out)
     r = subprocess.run([sys.executable, code_path], cwd=root, env=env,
                        capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
@@ -629,19 +671,56 @@ def sim_package_key(a: Auditor, code: str, parent: str) -> None:
     else:
         a.skip('executable-bit hashing test', 'POSIX only')
 
-    # Local package/ override trees
+    # Local package/ override trees (must define a package call like scan.mk matches)
     write_file(os.path.join(root, 'package/other-app/Makefile'), 'x\n')
     a.check(run_pkg_key(script, root)['pkg_fp'] == k0, 'unrelated package/ dir does not change key')
+    write_file(os.path.join(root, 'package/stray/gn/Makefile'), 'PKG_NAME:=gn\n')
+    a.check(run_pkg_key(script, root)['pkg_fp'] == k0,
+            'directory named like an override without a Build* call is ignored')
+    # Build/DefaultTargets is a valid scan.mk package call; the call may appear late in Makefile
+    write_file(os.path.join(root, 'package/deep/sing-box/Makefile'),
+               'PKG_NAME:=sing-box\n# ' + 'x' * 70000 + '\n$(eval $(call Build/DefaultTargets))\n')
+    a.check(run_pkg_key(script, root)['pkg_fp'] != k0,
+            'Build/DefaultTargets override with a large Makefile is hashed')
+    shutil.rmtree(os.path.join(root, 'package', 'deep'))
+    write_file(os.path.join(root, 'package/a/b/c/d/sing-box/Makefile'),
+               'PKG_NAME:=sing-box\n$(eval $(call BuildPackage,sing-box))\n')
+    a.check(run_pkg_key(script, root)['pkg_fp'] == k0,
+            'override deeper than scan.mk maxdepth is ignored')
+    shutil.rmtree(os.path.join(root, 'package', 'a'))
     write_file(os.path.join(root, 'package/feeds/packages/net/sing-box/Makefile'), 'x\n')
     a.check(run_pkg_key(script, root)['pkg_fp'] == k0, 'package/feeds symlink tree is ignored')
+    pkg_call = '$(eval $(call BuildPackage,sing-box))\n'
     ov = os.path.join(root, 'package/net/sing-box/Makefile')
-    write_file(ov, 'PKG_NAME:=sing-box\n')
+    write_file(ov, 'PKG_NAME:=sing-box\n' + pkg_call)
     kov = run_pkg_key(script, root)['pkg_fp']
     a.check(kov != k0, 'local package/ override for sing-box changes key')
     with open(ov, 'a', encoding='utf-8') as f:
         f.write('# change\n')
     a.check(run_pkg_key(script, root)['pkg_fp'] != kov, 'content change inside local override changes key')
-    shutil.rmtree(os.path.join(root, 'package'))
+    shutil.rmtree(os.path.join(root, 'package', 'net'))
+    a.check(run_pkg_key(script, root)['pkg_fp'] == k0, 'removing local override restores base key')
+    # Symlinked override dir (OpenWrt find -L follows it; POSIX only)
+    ext = os.path.join(root, 'external-sing-box')
+    write_file(os.path.join(ext, 'Makefile'), 'PKG_NAME:=sing-box\n' + pkg_call)
+    linkdir = os.path.join(root, 'package/linked/sing-box')
+    os.makedirs(os.path.dirname(linkdir), exist_ok=True)
+    try:
+        os.symlink(ext, linkdir)
+    except OSError as e:
+        a.skip('symlinked local override hashing test', str(e))
+    else:
+        try:
+            k_link = run_pkg_key(script, root)['pkg_fp']
+            a.check(k_link != k0, 'symlinked local package/ override changes key')
+            with open(os.path.join(ext, 'Makefile'), 'a', encoding='utf-8') as f:
+                f.write('# behind-link change\n')
+            k_link2 = run_pkg_key(script, root)['pkg_fp']
+            a.check(k_link2 != k_link, 'content change behind symlinked override changes key')
+        finally:
+            if os.path.islink(linkdir):
+                os.unlink(linkdir)
+    shutil.rmtree(os.path.join(root, 'package'), ignore_errors=True)
 
     # .config sensitivity
     cfg = os.path.join(root, '.config')
@@ -658,6 +737,9 @@ def sim_package_key(a: Auditor, code: str, parent: str) -> None:
         ('CONFIG_DEVEL=y', '# CONFIG_DEVEL is not set'),
         ('CONFIG_HOST_EXTRA_CFLAGS="-O1"', 'CONFIG_HOST_EXTRA_CFLAGS="-O2"'),
         ('CONFIG_IPV6=y', '# CONFIG_IPV6 is not set'),
+        ('CONFIG_HAS_ATOMIC64=y', '# CONFIG_HAS_ATOMIC64 is not set'),
+        ('CONFIG_LIBC="musl"', 'CONFIG_LIBC="glibc"'),
+        ('CONFIG_TARGET_rtl9617c=y', '# CONFIG_TARGET_rtl9617c is not set'),
     ]
     for old, new in mutations:
         write_file(cfg, PKG_CFG_BASE.replace(old, new))
@@ -669,6 +751,19 @@ def sim_package_key(a: Auditor, code: str, parent: str) -> None:
     write_file(cfg, PKG_CFG_BASE.replace('CONFIG_PACKAGE_luci-app-other=y', 'CONFIG_PACKAGE_luci-app-other=n')
                + 'CONFIG_PACKAGE_luci-app-extra=y\n')
     a.check(run_pkg_key(script, root)['pkg_fp'] == k0, 'unrelated CONFIG_PACKAGE_* change keeps key')
+    # Device/profile/rootfs selection only affects images, not these two packages
+    write_file(cfg, PKG_CFG_BASE.replace('CONFIG_TARGET_MULTI_PROFILE=y', '# CONFIG_TARGET_MULTI_PROFILE is not set')
+               .replace('CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1500_h10_2p5g=y',
+                        'CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_other=y')
+               + 'CONFIG_TARGET_ROOTFS_INITRAMFS=y\n')
+    a.check(run_pkg_key(script, root)['pkg_fp'] == k0,
+            'device/profile/rootfs selection changes do not invalidate package key')
+    make_pkg_fixture(root)
+    # CONFIG_LIBCURL_* belongs to curl; must not collide with the LIBC family prefix
+    write_file(cfg, PKG_CFG_BASE.replace('CONFIG_LIBCURL_OPENSSL=y', 'CONFIG_LIBCURL_OPENSSL=n')
+               .replace('CONFIG_LIBCURL_HTTP=y', '# CONFIG_LIBCURL_HTTP is not set')
+               + 'CONFIG_LIBCURL_FTP=y\n')
+    a.check(run_pkg_key(script, root)['pkg_fp'] == k0, 'CONFIG_LIBCURL_* changes do not invalidate package key')
     make_pkg_fixture(root)
 
     # AUTOREMOVE disables the package cache; commented-out form stays equivalent
@@ -681,8 +776,9 @@ def sim_package_key(a: Auditor, code: str, parent: str) -> None:
             'commented-out CONFIG_AUTOREMOVE keeps cache eligible and key stable')
     make_pkg_fixture(root)
 
-    # Framework / host / toolchain fingerprint changes must propagate
-    for label, kwargs in (('fw', {'fw': 'fw2'}), ('host', {'host': 'h2'}), ('tc', {'tc': 'tc2'})):
+    # Framework / host / toolchain / static config fingerprint changes must propagate
+    for label, kwargs in (('fw', {'fw': 'fw2'}), ('host', {'host': 'h2'}), ('tc', {'tc': 'tc2'}),
+                          ('static cfg', {'scfg': 'cfg2'})):
         k = run_pkg_key(script, root, **kwargs)['pkg_fp']
         a.check(k != k0, f'{label} fingerprint change invalidates package key')
 
@@ -698,9 +794,35 @@ def sim_package_key(a: Auditor, code: str, parent: str) -> None:
         a.check(False, 'missing feed trees still produce a fingerprint without crashing', str(e))
 
 
+FP_WORKFLOW = '''env:
+  BOARD: rtl9617c
+  SUBTARGET: generic
+jobs:
+  build:
+    steps:
+      - name: Generate per-device config
+        run: |
+          cat > .config <<EOF
+          CONFIG_TARGET_${BOARD}=y
+          CONFIG_TARGET_${BOARD}_${SUBTARGET}=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_foo=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_USE_LTO=y
+          CONFIG_CPU_TYPE="cortex-a53"
+          CONFIG_LIBC="musl"
+          CONFIG_LIBCURL_OPENSSL=y
+          EOF
+'''
+
 FP_FILES = {
     'Makefile': 'all:\n',
     'rules.mk': 'X=y\n',
+    '.github/workflows/release.yml': FP_WORKFLOW,
+    'target/linux/Makefile': '# target\n',
+    'target/linux/rtl9617c/Makefile': 'BOARD:=rtl9617c\n',
+    'target/linux/rtl9617c/generic/target.mk': 'CPU_TYPE:=cortex-a53\n',
     'config/Config-build.in': '# build\n',
     'config/Config-devel.in': '# devel\n',
     'config/Config-kernel.in': '# kernel\n',
@@ -764,6 +886,65 @@ def sim_fingerprints(a: Auditor, code: str, parent: str) -> None:
     r = mutate('toolchain/gcc/Makefile')
     a.check(r['fw_fp'] == base['fw_fp'] and r['host_fp'] == base['host_fp'] and r['tc_fp'] != base['tc_fp'],
             'toolchain change changes only toolchain fingerprint')
+    write_file(os.path.join(root, 'toolchain/gcc/Makefile'), FP_FILES['toolchain/gcc/Makefile'])
+
+    # --- static config fingerprint (target metadata + toolchain-relevant .config template) ---
+    st = run()
+    fp = st.get('static_cfg_fp', '')
+    a.check(bool(re.fullmatch(r'[0-9a-f]{12}', fp)),
+            'static_cfg_fp is a 12-hex fingerprint', fp)
+    a.check(st.get('static_suffix') == f'-c{fp}' and st['static_suffix'] != '',
+            'non-baseline static config yields deterministic -c<suffix> key suffix',
+            st.get('static_suffix'))
+
+    wf_path = os.path.join(root, '.github/workflows/release.yml')
+    orig_wf = FP_WORKFLOW
+    write_file(wf_path, orig_wf.replace(
+        'CONFIG_PACKAGE_luci=y\n',
+        'CONFIG_PACKAGE_luci=y\n          CONFIG_PACKAGE_newpkg=y\n'
+        '          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_bar=y\n'))
+    r = run()
+    a.check(r['static_cfg_fp'] == fp and r['fw_fp'] == base['fw_fp'],
+            'package/device selection in .config template does not change static cfg')
+    write_file(wf_path, orig_wf.replace('CONFIG_USE_LTO=y', '# CONFIG_USE_LTO is not set'))
+    r = run()
+    a.check(r['static_cfg_fp'] != fp and r['static_suffix'] != st['static_suffix']
+            and r['fw_fp'] == base['fw_fp'],
+            'toolchain-relevant CONFIG change changes static cfg suffix only')
+    write_file(wf_path, orig_wf)
+
+    tm_path = os.path.join(root, 'target/linux/rtl9617c/generic/target.mk')
+    orig_tm = FP_FILES['target/linux/rtl9617c/generic/target.mk']
+    write_file(tm_path, orig_tm + 'CPU_TYPE:=cortex-a55\n')
+    r = run()
+    a.check(r['static_cfg_fp'] != fp, 'target.mk change changes static cfg fingerprint')
+    write_file(tm_path, orig_tm)
+
+    mk_path = os.path.join(root, 'target/linux/rtl9617c/Makefile')
+    orig_mk = FP_FILES['target/linux/rtl9617c/Makefile']
+    write_file(mk_path, orig_mk + '# bump\n')
+    r = run()
+    a.check(r['static_cfg_fp'] != fp, 'target Makefile change changes static cfg fingerprint')
+    write_file(mk_path, orig_mk)
+
+    base_code = re.sub(r"STATIC_CFG_BASELINE = '[0-9a-f]{12}'",
+                       f"STATIC_CFG_BASELINE = '{fp}'", code, count=1)
+    a.check(base_code != code, 'fixture baseline can be pinned for compatibility test')
+    out2 = os.path.join(root, 'fp_out2.txt')
+    if os.path.exists(out2):
+        os.remove(out2)
+    rr = run_python(base_code, root, {'GITHUB_OUTPUT': out2})
+    a.check(rr.returncode == 0, 'baseline-pinned fingerprint script runs', (rr.stderr or '')[:200])
+    if rr.returncode == 0:
+        s2 = parse_github_output(out2)
+        a.check(s2.get('static_cfg_fp') == fp and s2.get('static_suffix') == '',
+                'baseline-matching static cfg yields empty suffix (v4 key compatible)', str(s2))
+
+    write_file(wf_path, orig_wf.replace('  BOARD: rtl9617c', '  BOARD: rtl9999'))
+    r = run()
+    a.check(r['static_cfg_fp'] != fp and r['static_suffix'] != st['static_suffix'],
+            'BOARD change changes static cfg fingerprint')
+    write_file(wf_path, orig_wf)
 
 
 def sim_normalize(a: Auditor, code: str, parent: str) -> None:
@@ -823,12 +1004,13 @@ def sim_invalidate(a: Auditor, script: str, parent: str) -> None:
         'staging_dir/toolchain-x/m',
     ]
 
-    def run_case(name, fw_changed, tc_hit, host_hit):
+    def run_case(name, fw_changed, tc_hit, host_hit, cfg_changed='false'):
         root = os.path.join(parent, 'inv_' + name)
         for m in markers:
             write_file(os.path.join(root, m), 'x\n')
         rendered = render(script, {
             'steps.fwcheck.outputs.fw_changed': fw_changed,
+            'steps.fwcheck.outputs.cfg_changed': cfg_changed,
             'steps.tc_cache.outputs.cache-hit': tc_hit,
             'steps.host_cache.outputs.cache-hit': host_hit,
             'steps.tc_cache.outputs.cache-matched-key': 'toolchain-rtl9617c-v4-test',
@@ -841,6 +1023,10 @@ def sim_invalidate(a: Auditor, script: str, parent: str) -> None:
 
     res = run_case('fw', 'true', 'false', 'false')
     a.check(not any(res.values()), 'fw_changed clears host, hostpkg and toolchain layers', str(res))
+
+    res = run_case('cfg', 'false', 'false', 'false', cfg_changed='true')
+    a.check(not any(res.values()),
+            'cfg_changed alone clears host, hostpkg and toolchain layers', str(res))
 
     res = run_case('tc', 'false', 'false', 'true')
     a.check(all(res[m] for m in markers[:4]) and not any(res[m] for m in markers[4:]),
@@ -1259,6 +1445,57 @@ def sim_refresh_delete(a: Auditor, refresh_run: str, parent: str) -> None:
             'self-heal logs the deleted entry', r.stdout.strip()[:200])
 
 
+def sim_drop_stale(a: Auditor, drop_run: str, parent: str) -> None:
+    """Exercise the pre-save stale package cache deletion against a fake API."""
+    a.section('Simulation: pre-save stale package cache drop')
+    blocks = extract_python_blocks(drop_run)
+    if not blocks:
+        a.check(False, 'pre-save drop step contains an embedded deletion script')
+        return
+    code_file = os.path.join(parent, 'drop_stale.py')
+    runner_file = os.path.join(parent, 'drop_stale_runner.py')
+    write_file(code_file, blocks[0])
+    write_file(runner_file, PRUNE_RUNNER)
+    key = 'singboxpkg-rtl9617c-v4-fpXYZ'
+
+    def run(tag, caches):
+        log = os.path.join(parent, f'drop_stale_{tag}.log')
+        if os.path.exists(log):
+            os.remove(log)
+        env = {
+            'GITHUB_TOKEN': 'test-token',
+            'GITHUB_REPOSITORY': 'owner/repo',
+            'PKG_FP': 'fpXYZ',
+            'FAKE_API_LOG': log,
+            'FAKE_CACHES': json.dumps(caches),
+        }
+        r = run_python(open(runner_file, encoding='utf-8').read(), parent, env, args=[code_file])
+        if r.returncode != 0:
+            raise RuntimeError((r.stdout + r.stderr)[:400])
+        calls = []
+        if os.path.exists(log):
+            with open(log, encoding='utf-8') as f:
+                calls = [ln.strip() for ln in f if ln.strip()]
+        return r, calls
+
+    r1, calls1 = run('present', [
+        {'id': 81, 'key': 'singboxpkg-rtl9617c-v4-other'},
+        {'id': 82, 'key': key},
+        {'id': 83, 'key': key + '-suffix'},
+    ])
+    a.check(any(c.startswith('DELETE ') and c.endswith('/actions/caches/82') for c in calls1)
+            and not any(c.startswith('DELETE ') and (c.endswith('/81') or c.endswith('/83')) for c in calls1),
+            'pre-save drop deletes only exact matching stale key', str(calls1))
+    a.check('deleted stale package cache entry before save' in r1.stdout,
+            'pre-save drop logs deletion', r1.stdout.strip()[:200])
+
+    r2, calls2 = run('absent', [{'id': 81, 'key': 'singboxpkg-rtl9617c-v4-other'}])
+    a.check(not any(c.startswith('DELETE ') for c in calls2),
+            'pre-save drop is a no-op when no stale entry exists', str(calls2))
+    a.check('no stale package cache entry present' in r2.stdout,
+            'pre-save drop reports absent entry', r2.stdout.strip()[:200])
+
+
 # ---------------------------------------------------------------------------
 # Live cache inventory
 # ---------------------------------------------------------------------------
@@ -1360,6 +1597,7 @@ def main() -> int:
         sim_refresh_pkg(audit, wa.scripts['refresh_pkg'], parent)
         sim_verify_pkg(audit, wa.scripts['verify_pkg'], parent)
         sim_refresh_delete(audit, wa.scripts['refresh_pkg'], parent)
+        sim_drop_stale(audit, wa.scripts['drop_pkg'], parent)
         sim_refresh_build(audit, wa.scripts['refresh_build'], parent)
         sim_prune(audit, wa.scripts['prune'], parent)
         if args.live:

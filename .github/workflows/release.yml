@@ -112,7 +112,7 @@ jobs:
         id: fp
         run: |
           python3 - <<'PY'
-          import hashlib, os
+          import hashlib, os, re
 
           def add_file(h, path):
               h.update(b'F')
@@ -157,11 +157,60 @@ jobs:
           host_fp = hashlib.sha256(f'host\n{fw_fp}\n{tools_fp}'.encode()).hexdigest()[:24]
           tc_key_fp = hashlib.sha256(f'tc\n{fw_fp}\n{tc_fp}'.encode()).hexdigest()[:24]
 
+          # 静态层（toolchain/host）相关的配置指纹：target 元数据 Makefile 与 workflow 的
+          # .config 模板中会影响工具链/宿主构建的项（目标/架构/CPU/内核、GCC/BINUTILS/MUSL/
+          # 加固/优化/CCACHE/DEVEL 等；不含包选择与设备列表，避免新增普通包就冷编工具链）。
+          # 与基线不同时给静态 key 追加确定性后缀，自动触发冷编而不必手工升 v4；与基线相同
+          # 则后缀为空，key 与既有 v4 缓存完全兼容，后续同配置运行复用新后缀 key。
+          # 常量在 v4 家族内保持不可变：改配置后不要更新它（否则会与旧基线未加后缀的 key
+          # 冲突），只有整体升级缓存家族版本时才可重设基线。
+          STATIC_CFG_BASELINE = '7649f2329e63'
+          sc = hashlib.sha256()
+          wf_cfg = []
+          board, subtarget = 'rtl9617c', 'generic'
+          try:
+              with open('.github/workflows/release.yml', encoding='utf-8', errors='replace') as wf:
+                  wf_text = wf.read()
+              mb = re.search(r'^  BOARD:\s*(\S+)', wf_text, re.M)
+              ms = re.search(r'^  SUBTARGET:\s*(\S+)', wf_text, re.M)
+              if mb:
+                  board = mb.group(1).strip()
+              if ms:
+                  subtarget = ms.group(1).strip()
+              m_cfg = re.search(r'cat > \.config <<[\'"]?EOF[\'"]?\r?\n(.*?)\r?\n[ \t]*EOF(?:\r?\n|$)', wf_text, re.S)
+              if m_cfg:
+                  tpl_re = re.compile(
+                      r'^CONFIG_(TARGET_(?!DEVICE_|MULTI_PROFILE|ROOTFS_)|CPU_|ARCH|HAS_|USE_|'
+                      r'GCC_|BINUTILS|MUSL|LIBC(?![A-Za-z0-9_])|TOOLCHAIN|EXTERNAL_TOOLCHAIN|'
+                      r'SOFT_FLOAT|PKG_|EXTRA_|HOST_|BUILD_|DEVEL|CCACHE|AUTOREMOVE|AUTOREBUILD|'
+                      r'REPRODUCIBLE_DEBUG_INFO|IPV6|DEBUG)[^=]*=')
+                  wf_cfg = sorted({ln.strip() for ln in m_cfg.group(1).splitlines()
+                                   if tpl_re.match(ln.strip())})
+              else:
+                  wf_cfg = ['<missing-config-template>']
+          except OSError:
+              wf_cfg = ['<missing-workflow>']
+          sc.update((f'board={board}\nsubtarget={subtarget}\ncfg:\n' + '\n'.join(wf_cfg) + '\n').encode())
+          for rel in (f'target/linux/{board}/Makefile',
+                      f'target/linux/{board}/{subtarget}/target.mk',
+                      'target/linux/Makefile'):
+              sc.update(f'T {rel}\n'.encode())
+              try:
+                  with open(rel, 'rb') as f:
+                      for chunk in iter(lambda: f.read(1 << 20), b''):
+                          sc.update(chunk)
+              except OSError:
+                  sc.update(b'<missing>\n')
+          static_cfg_fp = sc.hexdigest()[:12]
+          static_suffix = '' if static_cfg_fp == STATIC_CFG_BASELINE else f'-c{static_cfg_fp}'
+
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write(f'fw_fp={fw_fp}\n')
               f.write(f'host_fp={host_fp}\n')
               f.write(f'tc_fp={tc_key_fp}\n')
-          print(f"cache fingerprints: fw={fw_fp} tools={tools_fp} tc={tc_fp} -> host_key={host_fp} tc_key={tc_key_fp}")
+              f.write(f'static_cfg_fp={static_cfg_fp}\n')
+              f.write(f'static_suffix={static_suffix}\n')
+          print(f"cache fingerprints: fw={fw_fp} tools={tools_fp} tc={tc_fp} -> host_key={host_fp} tc_key={tc_key_fp} static_cfg={static_cfg_fp} suffix={static_suffix or '-'}")
           PY
 
       # 框架指纹探针（几字节文件，记录上次成功构建所用的 FW_FP）。key 由 FW_FP 决定：
@@ -173,7 +222,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: .ci-meta
-          key: fwprobe-rtl9617c-v4-${{ steps.fp.outputs.fw_fp }}
+          key: fwprobe-rtl9617c-v4-${{ steps.fp.outputs.fw_fp }}${{ steps.fp.outputs.static_suffix }}
           restore-keys: |
             fwprobe-rtl9617c-v4-
 
@@ -189,6 +238,19 @@ jobs:
           else
             echo "fw_changed=true" >> "$GITHUB_OUTPUT"
             echo "framework fingerprint changed: old='${old:-<none>}' -> new='$cur'"
+          fi
+          cur_cfg='${{ steps.fp.outputs.static_cfg_fp }}'
+          suffix='${{ steps.fp.outputs.static_suffix }}'
+          old_cfg=''
+          if [ -f .ci-meta/static_cfg ]; then old_cfg=$(tr -d '\r\n' < .ci-meta/static_cfg); fi
+          # 旧 probe 尚无 static_cfg 文件且当前 suffix 为空 → 当前就是基线配置，视为未变；
+          # 其余情况（新增配置后缀，或对比记录值不同）都必须清静态层冷编。
+          if [ "$old_cfg" = "$cur_cfg" ] || { [ -z "$old_cfg" ] && [ -z "$suffix" ]; }; then
+            echo "cfg_changed=false" >> "$GITHUB_OUTPUT"
+            echo "static config fingerprint unchanged ($cur_cfg)"
+          else
+            echo "cfg_changed=true" >> "$GITHUB_OUTPUT"
+            echo "static config fingerprint changed: old='${old_cfg:-<none>}' -> new='$cur_cfg' (suffix='$suffix')"
           fi
 
       # ccache 验证：rules.mk 强制 export CCACHE_DIR=$(TOPDIR)/.ccache，会覆盖 workflow env；
@@ -211,7 +273,7 @@ jobs:
           path: |
             staging_dir/toolchain-*
             build_dir/toolchain-*
-          key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}
+          key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}${{ steps.fp.outputs.static_suffix }}
           restore-keys: |
             toolchain-rtl9617c-v4-
 
@@ -224,7 +286,7 @@ jobs:
             staging_dir/hostpkg
             build_dir/host
             build_dir/hostpkg
-          key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}
+          key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}${{ steps.fp.outputs.static_suffix }}
           restore-keys: |
             host-rtl9617c-v4-
 
@@ -279,11 +341,11 @@ jobs:
       - name: Invalidate stale cache layers
         run: |
           set -euo pipefail
-          echo "cache outputs: fw_changed=${{ steps.fwcheck.outputs.fw_changed }} tc_hit=${{ steps.tc_cache.outputs.cache-hit }} host_hit=${{ steps.host_cache.outputs.cache-hit }}"
+          echo "cache outputs: fw_changed=${{ steps.fwcheck.outputs.fw_changed }} cfg_changed=${{ steps.fwcheck.outputs.cfg_changed }} tc_hit=${{ steps.tc_cache.outputs.cache-hit }} host_hit=${{ steps.host_cache.outputs.cache-hit }}"
           echo "  tc matched key: ${{ steps.tc_cache.outputs.cache-matched-key }}"
           echo "  host matched key: ${{ steps.host_cache.outputs.cache-matched-key }}"
-          if [ "${{ steps.fwcheck.outputs.fw_changed }}" = "true" ]; then
-            echo "==> framework changed: clear host tools + toolchain for a cold rebuild"
+          if [ "${{ steps.fwcheck.outputs.fw_changed }}" = "true" ] || [ "${{ steps.fwcheck.outputs.cfg_changed }}" = "true" ]; then
+            echo "==> framework or static build config changed: clear host tools + toolchain for a cold rebuild"
             rm -rf build_dir/host build_dir/hostpkg staging_dir/host staging_dir/hostpkg build_dir/toolchain-* staging_dir/toolchain-*
           elif [ "${{ steps.tc_cache.outputs.cache-hit }}" != "true" ]; then
             echo "==> toolchain cache miss: clear toolchain layers for a cold rebuild (host cache kept)"
@@ -458,18 +520,28 @@ jobs:
           FW_FP: ${{ steps.fp.outputs.fw_fp }}
           HOST_FP: ${{ steps.fp.outputs.host_fp }}
           TC_FP: ${{ steps.fp.outputs.tc_fp }}
+          STATIC_CFG_FP: ${{ steps.fp.outputs.static_cfg_fp }}
         run: |
           python3 - <<'PY'
           import hashlib, os, re
 
           def add_tree(h, top):
-              for dirpath, dirnames, filenames in os.walk(top, topdown=True):
+              # 本地覆盖包可能是目录符号链接（OpenWrt 的 find -L 会跟随）：顶层为符号
+              # 链接时沿真实目录遍历，但路径仍按覆盖包路径记录，保证哈希确定且随内容变化。
+              base = top
+              walk_top = os.path.realpath(top) if os.path.islink(top) else top
+
+              def rel_of(p):
+                  r = os.path.relpath(p, walk_top).replace(os.sep, '/')
+                  return base if r == '.' else f'{base}/{r}'
+
+              for dirpath, dirnames, filenames in os.walk(walk_top, topdown=True):
                   dirnames[:] = sorted(d for d in dirnames if d != '.git')
                   for name in sorted(filenames):
                       if name == '.git':
                           continue
                       p = os.path.join(dirpath, name)
-                      rel = p.replace(os.sep, '/')
+                      rel = rel_of(p)
                       if os.path.islink(p):
                           h.update(b'L')
                           h.update(rel.encode())
@@ -488,7 +560,7 @@ jobs:
                   for d in dirnames:
                       p = os.path.join(dirpath, d)
                       if os.path.islink(p):
-                          rel = p.replace(os.sep, '/')
+                          rel = rel_of(p)
                           h.update(b'L')
                           h.update(rel.encode())
                           h.update(b'\0')
@@ -496,7 +568,7 @@ jobs:
                           h.update(b'\0')
 
           h = hashlib.sha256()
-          h.update(f"fw={os.environ['FW_FP']}\nhost={os.environ['HOST_FP']}\ntc={os.environ['TC_FP']}\n".encode())
+          h.update(f"fw={os.environ['FW_FP']}\nhost={os.environ['HOST_FP']}\ntc={os.environ['TC_FP']}\nscfg={os.environ.get('STATIC_CFG_FP', '')}\n".encode())
           for tree in [
               'feeds/packages/libs/libcronet',
               'feeds/packages/net/sing-box',
@@ -506,10 +578,14 @@ jobs:
               h.update(f'T {tree}\n'.encode())
               if os.path.isdir(tree):
                   add_tree(h, tree)
-          # 本地覆盖包：OpenWrt 会优先使用 package/ 下的同名包而不是 feed。
-          # 若存在 sing-box/libcronet/golang/gn 的本地覆盖目录，也纳入指纹，
+          # 本地覆盖包：OpenWrt 会优先使用 package/ 下的同名包而不是 feed（scan.awk 以
+          # 目录名匹配覆盖，且 find -L 会跟随符号链接目录）。若存在 sing-box/libcronet/
+          # golang/gn 的本地覆盖目录（含定义包的真实 Makefile），也纳入指纹，
           # 否则覆盖源码更新会被静默忽略、继续复用 feed 源码编译出的旧产物。
           override_names = {'sing-box', 'libcronet', 'golang', 'gn'}
+          # 与 include/scan.mk 的包识别保持一致：仅含 Build/DefaultTargets/BuildPackage/
+          # BuildContainer/BuildCompose/KernelPackage 调用的 Makefile 才是有效包定义。
+          pkg_call_re = re.compile(rb'call\s+(?:Build/DefaultTargets|BuildPackage|BuildContainer|BuildCompose|KernelPackage)')
           local_overrides = []
           if os.path.isdir('package'):
               for dirpath, dirnames, _ in os.walk('package'):
@@ -518,22 +594,42 @@ jobs:
                   else:
                       dirnames[:] = sorted(d for d in dirnames if d != '.git')
                   for d in dirnames:
-                      if d in override_names:
-                          p = os.path.join(dirpath, d)
-                          if os.path.isdir(p) and not os.path.islink(p):
-                              local_overrides.append(p.replace(os.sep, '/'))
+                      if d not in override_names:
+                          continue
+                      p = os.path.join(dirpath, d)
+                      if not os.path.isdir(p):  # 允许目录符号链接，与 OpenWrt find -L 一致
+                          continue
+                      # scan.mk 以 SCAN_DEPTH=5 扫描 package（含 Makefile 自身一层）：
+                      # 目录层级超过 4 的 Makefile 不会被 OpenWrt 识别为包，忽略可避免误失效。
+                      if len(os.path.relpath(p, 'package').split(os.sep)) > 4:
+                          continue
+                      mk = os.path.join(p, 'Makefile')
+                      if not os.path.isfile(mk):
+                          continue
+                      try:
+                          with open(mk, 'rb') as mf:
+                              body = mf.read()
+                      except OSError:
+                          continue
+                      if pkg_call_re.search(body):
+                          local_overrides.append(p.replace(os.sep, '/'))
           for tree in sorted(local_overrides):
               h.update(f'T {tree}\n'.encode())
               add_tree(h, tree)
           # .config 中影响这两包（含 cgo/Go 编译、strip/PIE/加固、LTO/gc-sections、
           # 优化/额外编译选项、工具链与 libc/架构等）的开关：按前缀族统一覆盖，避免逐个枚举漏项。
-          # 注意：不含 CONFIG_PACKAGE_<其它包>，因此无关包的增删不会让本缓存失效。
+          # 注意：不含 CONFIG_PACKAGE_<其它包>，因此无关包的增删不会让本缓存失效；
+          # TARGET_ 排除 DEVICE_/MULTI_PROFILE/ROOTFS_（仅镜像/设备选择，不影响两包编译），
+          # 增删设备时不必重编并重新上传约 1.6GB 的包缓存。
+          # LIBC 加负向前瞻避免误匹配 CONFIG_LIBCURL_*（curl 的包配置与两包编译无关）；
+          # HAS_ 覆盖 HAS_ATOMIC64/HAS_FPU/HAS_SPE_FPU 等影响依赖与编译特性的目标开关；
+          # SRC_ 覆盖 CONFIG_SRC_TREE_OVERRIDE 等源码选取开关。
           cfg_re = re.compile(
-              r'^CONFIG_(SING_BOX|GOLANG_|TARGET_|PKG_|USE_|EXTRA_|EXTERNAL_TOOLCHAIN|'
+              r'^CONFIG_(SING_BOX|GOLANG_|TARGET_(?!DEVICE_|MULTI_PROFILE|ROOTFS_)|PKG_|USE_|EXTRA_|EXTERNAL_TOOLCHAIN|'
               r'ARCH|CPU_|HOST_|BUILD_|STRIP|SSTRIP|NO_STRIP|REPRODUCIBLE|IPV6|DEBUG|'
-              r'OPTIMIZE_|LTO|GC_|GCC_|BINUTILS|TOOLCHAIN|MUSL|LIBC|SOFT_FLOAT|HAS_FPU|'
+              r'OPTIMIZE_|LTO|GC_|GCC_|BINUTILS|TOOLCHAIN|MUSL|LIBC(?![A-Za-z0-9_])|SOFT_FLOAT|HAS_|'
               r'NOMMU|CCACHE|DEVEL|AUTOREMOVE|AUTOREBUILD|OPTIMIZATION|LIBGCC_|NATIVE_TOOLCHAIN|'
-              r'PACKAGE_(?:libcronet|sing-box))[^=]*=.*$')
+              r'SRC_|PACKAGE_(?:libcronet|sing-box))[^=]*=.*$')
           cfg = []
           not_eligible = []
           if os.path.isfile('.config'):
@@ -698,7 +794,7 @@ jobs:
                   'X-GitHub-Api-Version': '2022-11-28',
                   'User-Agent': 'cache-prune',
               }
-              q = urllib.parse.urlencode({'key': key})
+              q = urllib.parse.urlencode({'key': key, 'per_page': 100})
               req = urllib.request.Request(f'{api}?{q}', headers=headers)
               with urllib.request.urlopen(req, timeout=30) as resp:
                   data = json.load(resp)
@@ -888,6 +984,7 @@ jobs:
         run: |
           mkdir -p .ci-meta
           printf '%s\n' "${{ steps.fp.outputs.fw_fp }}" > .ci-meta/fw_fp
+          printf '%s\n' "${{ steps.fp.outputs.static_cfg_fp }}" > .ci-meta/static_cfg
 
       # ===== 仅 main 分支、编译成功后保存缓存（save 与 restore 分离，tag/手动构建不写副本）=====
       - name: Save framework probe
@@ -896,7 +993,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: .ci-meta
-          key: fwprobe-rtl9617c-v4-${{ steps.fp.outputs.fw_fp }}
+          key: fwprobe-rtl9617c-v4-${{ steps.fp.outputs.fw_fp }}${{ steps.fp.outputs.static_suffix }}
 
       - name: Save toolchain
         if: success() && github.ref == 'refs/heads/main' && steps.tc_cache.outputs.cache-hit != 'true'
@@ -906,7 +1003,7 @@ jobs:
           path: |
             staging_dir/toolchain-*
             build_dir/toolchain-*
-          key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}
+          key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}${{ steps.fp.outputs.static_suffix }}
 
       - name: Save host tools
         if: success() && github.ref == 'refs/heads/main' && steps.host_cache.outputs.cache-hit != 'true'
@@ -918,7 +1015,7 @@ jobs:
             staging_dir/hostpkg
             build_dir/host
             build_dir/hostpkg
-          key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}
+          key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}${{ steps.fp.outputs.static_suffix }}
 
       - name: Save ccache
         if: success() && github.ref == 'refs/heads/main'
@@ -943,6 +1040,49 @@ jobs:
         with:
           path: dl/go-mod-cache
           key: gomod-rtl9617c-v4-${{ github.run_id }}
+
+      # 保存前兜底清理：Refresh 自愈时若 REST DELETE 临时失败（网络/限流），旧坏条目仍在，
+      # 随后 Save 会因同名 key 不可变而静默失败，下轮继续命中坏快照形成循环。此处再按精确
+      # key 查询并删除一次（正常 miss/首次保存时查不到条目，为无副作用空操作）。失败仅告警，
+      # 不阻塞 Save：条目确不存在时仍可正常写入。
+      - name: Drop stale package cache entry before save
+        id: pkgdrop
+        if: success() && github.ref == 'refs/heads/main' && steps.pkgfp.outputs.pkg_cache_eligible != 'false' && steps.pkgverify.outputs.ready == 'true' && (steps.pkgcache.outputs.cache-hit != 'true' || steps.pkgrefresh.outputs.incomplete == 'true')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PKG_FP: ${{ steps.pkgfp.outputs.pkg_fp }}
+        run: |
+          python3 - <<'PY' || echo "::warning::failed to pre-delete stale package cache entry (save may fail if key already exists)"
+          import json, os, urllib.parse, urllib.request
+          token = os.environ.get('GITHUB_TOKEN', '')
+          repo = os.environ.get('GITHUB_REPOSITORY', '')
+          fp = os.environ.get('PKG_FP', '')
+          key = f"singboxpkg-rtl9617c-v4-{fp}"
+          if token and repo and fp:
+              api = f"https://api.github.com/repos/{repo}/actions/caches"
+              headers = {
+                  'Authorization': f'Bearer {token}',
+                  'Accept': 'application/vnd.github+json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'cache-prune',
+              }
+              q = urllib.parse.urlencode({'key': key, 'per_page': 100})
+              req = urllib.request.Request(f'{api}?{q}', headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.load(resp)
+              found = False
+              for c in data.get('actions_caches', []):
+                  if c.get('key') == key:
+                      found = True
+                      dreq = urllib.request.Request(f"{api}/{c['id']}", method='DELETE', headers=headers)
+                      with urllib.request.urlopen(dreq, timeout=30):
+                          pass
+                      print(f"deleted stale package cache entry before save: {key} (id={c['id']})")
+              if not found:
+                  print(f"no stale package cache entry present for {key}")
+          else:
+              print("stale-entry pre-delete skipped: missing token/repo/key")
+          PY
 
       # 包级缓存：仅 main 构建成功、未命中（冷编产出）或本轮检测到残缺快照并已删除重建时保存；
       # 完整命中轮跳过保存，避免重复写同名 key 报错。保存前由 Verify 步确认目录完整。
