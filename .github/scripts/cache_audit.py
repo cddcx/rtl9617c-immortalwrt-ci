@@ -1,0 +1,1237 @@
+#!/usr/bin/env python3
+"""Automated audit for the cache logic in .github/workflows/release.yml.
+
+The audit has three layers:
+
+1. Static invariants on the workflow YAML: unique step ids, valid `steps.<id>`
+   references, shell/Python syntax, restore/save pairing, path parity, cache
+   family coverage in the prune step, save-step safety guards and ordering.
+2. Behavioural simulations: the embedded Python/shell snippets extracted from
+   the workflow are executed against synthetic fixtures (package cache key
+   determinism/invalidation, framework fingerprints, timestamp normalisation,
+   stale-layer invalidation, package stamp refresh, build stamp refresh and
+   cache pruning against a fake GitHub API).
+3. Optional `--live` inventory of the repository's GitHub Actions caches
+   (requires GITHUB_TOKEN with actions:read) to detect unknown cache families,
+   stale legacy keys and quota pressure.
+
+Exit code is non-zero if any check fails. Requires PyYAML.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    print("ERROR: PyYAML is required (pip/apt install python3-yaml)", file=sys.stderr)
+    sys.exit(2)
+
+
+# ---------------------------------------------------------------------------
+# Cache policy expectations
+# ---------------------------------------------------------------------------
+
+ROLLING_FAMILIES = {
+    'ccache-rtl9617c-v4-',
+    'gobuild-rtl9617c-v4-',
+    'gomod-rtl9617c-v4-',
+}
+STATIC_FAMILIES = {
+    'toolchain-rtl9617c-v4-',
+    'host-rtl9617c-v4-',
+    'fwprobe-rtl9617c-v4-',
+}
+PKG_FAMILY = 'singboxpkg-rtl9617c-v4-'
+ALL_FAMILIES = ROLLING_FAMILIES | STATIC_FAMILIES | {PKG_FAMILY}
+EXPECTED_KEEP = {
+    'toolchain-rtl9617c-v4-': 2,
+    'host-rtl9617c-v4-': 2,
+    'fwprobe-rtl9617c-v4-': 2,
+    'ccache-rtl9617c-v4-': 1,
+    'gobuild-rtl9617c-v4-': 1,
+    'gomod-rtl9617c-v4-': 1,
+    PKG_FAMILY: 2,
+}
+
+BASE_EPOCH = 946684800  # 2000-01-01 00:00:00 UTC (script touches local 2000-01-01)
+OLD_TS = 1797723240  # 2026-12-20 02:14:00 UTC, arbitrary restored mtime
+
+
+class Auditor:
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = []
+        self.skipped = []
+
+    def section(self, title: str) -> None:
+        print(f"\n=== {title} ===")
+
+    def check(self, cond: bool, name: str, detail: str = '') -> bool:
+        if cond:
+            self.passed += 1
+            print(f"  PASS  {name}")
+        else:
+            self.failed.append((name, detail))
+            print(f"  FAIL  {name}" + (f": {detail}" if detail else ''))
+        return bool(cond)
+
+    def skip(self, name: str, detail: str = '') -> None:
+        self.skipped.append((name, detail))
+        print(f"  SKIP  {name}" + (f": {detail}" if detail else ''))
+
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+
+def write_file(path: str, content: str = 'x\n') -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(content)
+
+
+def find_bash() -> str:
+    cands = []
+    if os.environ.get('CACHE_AUDIT_BASH'):
+        cands.append(os.environ['CACHE_AUDIT_BASH'])
+    cands.append(shutil.which('bash'))
+    if sys.platform.startswith('win'):
+        cands += [
+            r'C:\Program Files\Git\bin\bash.exe',
+            r'C:\Program Files\Git\usr\bin\bash.exe',
+        ]
+    for c in cands:
+        if c and (os.path.isfile(c) or shutil.which(c)):
+            return c
+    raise RuntimeError('bash executable not found (set CACHE_AUDIT_BASH)')
+
+
+def bash_env(bash: str) -> dict:
+    d = os.path.dirname(os.path.abspath(bash)).replace('\\', '/')
+    # Git for Windows bash: coreutils/find live in the same usr/bin directory.
+    # Include the parent of usr as well in case bash is <root>/bin/bash.
+    root = d
+    if d.lower().endswith('/usr/bin'):
+        root = d[:-len('/usr/bin')]
+    path_parts = [d, root + '/usr/bin', '/usr/bin', '/bin']
+    seen, parts = set(), []
+    for p in path_parts:
+        if p not in seen:
+            seen.add(p)
+            parts.append(p)
+    return {
+        'PATH': ':'.join(parts),
+        'HOME': os.environ.get('HOME', tempfile.gettempdir()).replace('\\', '/'),
+        'LC_ALL': 'C',
+        'LANG': 'C',
+    }
+
+
+def bash_script_path(path: str) -> str:
+    if sys.platform.startswith('win'):
+        m = re.match(r'^([A-Za-z]):[\\/](.*)$', path)
+        if m:
+            return '/' + m.group(1).lower() + '/' + m.group(2).replace('\\', '/')
+    return path
+
+
+def run_bash(script_text: str, cwd: str, env_extra: dict | None = None, timeout: int = 120):
+    bash = find_bash()
+    fd, path = tempfile.mkstemp(suffix='.sh')
+    os.close(fd)
+    try:
+        with open(path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(script_text)
+        env = bash_env(bash)
+        env.update({k: str(v) for k, v in (env_extra or {}).items()})
+        return subprocess.run([bash, bash_script_path(path)], cwd=cwd, env=env,
+                              capture_output=True, text=True, timeout=timeout)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def run_python(code: str, cwd: str, env_extra: dict | None = None, timeout: int = 120, args=None):
+    fd, path = tempfile.mkstemp(suffix='.py')
+    os.close(fd)
+    try:
+        with open(path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(code)
+        env = dict(os.environ)
+        env.update({k: str(v) for k, v in (env_extra or {}).items()})
+        argv = [sys.executable, path] + [str(a) for a in (args or [])]
+        return subprocess.run(argv, cwd=cwd, env=env, capture_output=True,
+                              text=True, timeout=timeout)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+_EXPR_RE = re.compile(r'\$\{\{\s*(.*?)\s*\}\}')
+
+
+def render(text: str, mapping: dict) -> str:
+    def repl(m):
+        key = m.group(1).strip()
+        if key not in mapping:
+            raise KeyError(f'unmapped GitHub expression: {key}')
+        return str(mapping[key])
+    return _EXPR_RE.sub(repl, text)
+
+
+HEREDOC_RE = re.compile(
+    r"python3?\s+-\s+<<'([A-Za-z_][A-Za-z0-9_]*)'[^\n]*\n(.*?)\n\1[ \t]*(?=\n|$)", re.S)
+
+
+def extract_python_blocks(script: str) -> list:
+    return [m.group(2) for m in HEREDOC_RE.finditer(script)]
+
+
+def parse_github_output(path: str) -> dict:
+    out = {}
+    if not os.path.exists(path):
+        return out
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            line = line.rstrip('\r\n')
+            if '=' in line:
+                k, v = line.split('=', 1)
+                out[k] = v
+    return out
+
+
+def parse_paths(value) -> list:
+    if isinstance(value, list):
+        lines = value
+    else:
+        lines = str(value).splitlines()
+    return [ln.strip().rstrip('/') for ln in lines if ln.strip()]
+
+
+def family_of(key: str):
+    m = re.match(r'^([A-Za-z0-9._-]+?-v\d+-)', key.strip())
+    return m.group(1) if m else None
+
+
+def extract_assignment(code: str, name: str):
+    tree = ast.parse(code)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == name:
+                    return ast.literal_eval(node.value)
+    raise KeyError(name)
+
+
+# ---------------------------------------------------------------------------
+# Static workflow audit
+# ---------------------------------------------------------------------------
+
+class WorkflowAudit:
+    def __init__(self, audit: Auditor, workflow_path: str):
+        self.a = audit
+        self.path = workflow_path
+        with open(workflow_path, encoding='utf-8') as f:
+            self.raw = f.read()
+        self.wf = yaml.safe_load(self.raw)
+        self.steps = self.wf['jobs']['build']['steps']
+        self.by_name = {}
+        self.by_id = {}
+        for i, s in enumerate(self.steps):
+            name = s.get('name')
+            if name is not None:
+                self.by_name[name] = (i, s)
+            if 'id' in s:
+                self.by_id[s['id']] = (i, s)
+
+    def idx(self, name: str) -> int:
+        if name not in self.by_name:
+            raise KeyError(f'step not found: {name!r} (update cache_audit.py)')
+        return self.by_name[name][0]
+
+    def step(self, name: str) -> dict:
+        return self.by_name[name][1]
+
+    def run_checks(self) -> None:
+        a = self.a
+        a.section('Workflow structure and syntax')
+        steps = self.steps
+        ids = [s['id'] for s in steps if 'id' in s]
+        a.check(len(ids) == len(set(ids)), 'step ids are unique',
+                f'duplicates={sorted({x for x in ids if ids.count(x) > 1})}')
+        names = [s.get('name') for s in steps]
+        a.check(len(names) == len(set(names)), 'step names are unique')
+
+        # all steps.<id> references resolve; references only point backwards
+        bad_refs = []
+        for i, s in enumerate(steps):
+            blob = json.dumps(s, ensure_ascii=False)
+            for m in re.finditer(r'steps\.([A-Za-z0-9_-]+)\.', blob):
+                ref = m.group(1)
+                if ref not in self.by_id:
+                    bad_refs.append(f'step#{i} {s.get("name")} -> steps.{ref} (missing)')
+                elif self.by_id[ref][0] >= i:
+                    bad_refs.append(f'step#{i} {s.get("name")} -> steps.{ref} (not previous)')
+        a.check(not bad_refs, 'all steps.<id> references resolve to earlier steps', '; '.join(bad_refs))
+
+        # shell syntax of every run step + Python heredoc syntax
+        bash = find_bash()
+        shell_bad, py_bad = [], []
+        for s in steps:
+            run = s.get('run')
+            if not run:
+                continue
+            fd, tmp = tempfile.mkstemp(suffix='.sh')
+            os.close(fd)
+            try:
+                with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+                    f.write(run)
+                r = subprocess.run([bash, '-n', tmp], capture_output=True, text=True)
+                if r.returncode != 0:
+                    shell_bad.append(f'{s.get("name")}: {r.stderr.strip()[:160]}')
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            for j, code in enumerate(extract_python_blocks(run)):
+                try:
+                    ast.parse(code)
+                except SyntaxError as e:
+                    py_bad.append(f'{s.get("name")} block#{j}: {e}')
+        a.check(not shell_bad, 'bash -n passes for every run step', '; '.join(shell_bad))
+        a.check(not py_bad, 'embedded Python heredocs parse', '; '.join(py_bad))
+
+        perms = self.wf.get('permissions', {})
+        a.check(isinstance(perms, dict) and perms.get('actions') == 'write',
+                "workflow permissions include actions: write (needed for prune/self-heal DELETE)")
+
+        a.section('Cache restore/save pairing and safety')
+        restores = [s for s in steps if str(s.get('uses', '')).startswith('actions/cache/restore')]
+        saves = [s for s in steps if str(s.get('uses', '')).startswith('actions/cache/save')]
+        r_by_fam, s_by_fam = {}, {}
+        for kind, coll, dst in (('restore', restores, r_by_fam), ('save', saves, s_by_fam)):
+            for s in coll:
+                key = str(s.get('with', {}).get('key', '')).strip()
+                fam = family_of(render(key, {})) if '${' not in key else family_of(
+                    re.sub(r'\$\{\{.*?\}\}', 'x', key))
+                if not fam:
+                    a.check(False, f'{kind} {s.get("name")}: key has recognizable family prefix', key)
+                    continue
+                if fam in dst:
+                    a.check(False, f'family {fam} has a single {kind} step',
+                            f'{dst[fam].get("name")} and {s.get("name")}')
+                dst[fam] = s
+        a.check(set(r_by_fam) == ALL_FAMILIES,
+                'restore steps cover exactly the expected cache families',
+                f'got={sorted(r_by_fam)}')
+        a.check(set(s_by_fam) == ALL_FAMILIES,
+                'save steps cover exactly the expected cache families',
+                f'got={sorted(s_by_fam)}')
+
+        for fam in sorted(ALL_FAMILIES):
+            rs, ss = r_by_fam.get(fam), s_by_fam.get(fam)
+            if not rs or not ss:
+                continue
+            rkey = str(rs['with']['key']).strip()
+            skey = str(ss['with']['key']).strip()
+            a.check(rkey == skey, f'{fam}: restore key template equals save key template',
+                    f'{rkey!r} vs {skey!r}')
+            rpaths = set(parse_paths(rs['with'].get('path', '')))
+            spaths = set(parse_paths(ss['with'].get('path', '')))
+            a.check(rpaths == spaths, f'{fam}: restore paths equal save paths',
+                    f'restore={sorted(rpaths)} save={sorted(spaths)}')
+
+            rks = rs['with'].get('restore-keys')
+            if fam == PKG_FAMILY:
+                a.check(not rks, f'{fam}: no restore-keys fallback (strict content-addressed hit)')
+            else:
+                entries = []
+                if isinstance(rks, list):
+                    entries = [x for x in rks]
+                elif rks:
+                    entries = [x for x in str(rks).splitlines()]
+                entries = [e.strip() for e in entries if e.strip() and not e.strip().startswith('#')]
+                a.check(entries and entries[0] == fam,
+                        f'{fam}: restore-keys starts with its own v4 prefix', f'{entries}')
+                bad = [e for e in entries if not fam.startswith(e)]
+                a.check(not bad, f'{fam}: every restore-key is a prefix of its own family', f'{bad}')
+
+            sif = str(ss.get('if', ''))
+            a.check('success()' in sif and "github.ref == 'refs/heads/main'" in sif,
+                    f'{fam}: save guarded by success() and main branch', sif)
+            a.check(ss.get('continue-on-error') is True,
+                    f'{fam}: save has continue-on-error: true (never fail a good build)')
+
+            if fam in ROLLING_FAMILIES:
+                a.check('github.run_id' in rkey and rkey.endswith('-{{ github.run_id }}'.replace('{{', '${{')) or
+                        'github.run_id' in rkey,
+                        f'{fam}: rolling key is run_id scoped', rkey)
+                a.check('cache-hit' not in sif,
+                        f'{fam}: rolling snapshot is saved on every successful main build', sif)
+            else:
+                a.check('github.run_id' not in rkey,
+                        f'{fam}: static key uses content fingerprint', rkey)
+                rid = rs.get('id')
+                a.check(rid and f'steps.{rid}.outputs.cache-hit != \'true\'' in sif,
+                        f'{fam}: save skipped when restore was an exact hit', sif)
+
+        # Package cache specific gates
+        pkg_r = r_by_fam.get(PKG_FAMILY, {})
+        pkg_s = s_by_fam.get(PKG_FAMILY, {})
+        a.check('pkg_cache_eligible' in str(pkg_r.get('if', '')),
+                'package restore disabled when fingerprint says ineligible (AUTOREMOVE)',
+                str(pkg_r.get('if')))
+        s_if = str(pkg_s.get('if', ''))
+        for token in ('pkg_cache_eligible', 'pkgverify', 'cache-hit', 'incomplete'):
+            a.check(token in s_if, f'package save condition covers {token}', s_if)
+
+        a.section('Prune policy consistency')
+        prune_step = self.step('Prune old cache entries')
+        prune_py = extract_python_blocks(prune_step['run'])[0]
+        fams = extract_assignment(prune_py, 'FAMILIES')
+        legacy = extract_assignment(prune_py, 'LEGACY_FAMILIES')
+        a.check(fams == EXPECTED_KEEP, 'Prune FAMILIES matches expected families and keep counts',
+                f'got={fams}')
+        a.check(isinstance(legacy, tuple) and all(isinstance(x, str) for x in legacy),
+                'Prune LEGACY_FAMILIES is a tuple of strings', f'{legacy}')
+        a.check(not (set(legacy) & ALL_FAMILIES) and
+                all(any(f.startswith(l) for f in ALL_FAMILIES) for l in legacy),
+                'legacy prefixes only shadow (not equal) v4 families', f'{legacy}')
+        a.check("not key.startswith(V4_PREFIXES)" in prune_py,
+                'Prune excludes active v4 keys from legacy deletion')
+        pr_if = str(prune_step.get('if', ''))
+        a.check('success()' in pr_if and "github.ref == 'refs/heads/main'" in pr_if,
+                'Prune only runs on successful main builds', pr_if)
+
+        a.section('Step ordering invariants')
+        constraints = [
+            ('Compute cache fingerprints', 'Restore framework probe'),
+            ('Restore framework probe', 'Check framework fingerprint'),
+            ('Check framework fingerprint', 'Invalidate stale cache layers'),
+            ('Invalidate stale cache layers', 'Compile firmware'),
+            ('Update and install feeds', 'Normalize source timestamps'),
+            ('Normalize source timestamps', 'Compile firmware'),
+            ('Update and install feeds', 'Compute package cache key'),
+            ('Generate per-device config', 'Compute package cache key'),
+            ('Compute package cache key', 'Restore cached libcronet + sing-box builds'),
+            ('Package cache diagnostics (after restore)', 'Refresh restored package stamps'),
+            ('Restore cached libcronet + sing-box builds', 'Refresh restored package stamps'),
+            ('Refresh restored package stamps', 'Compile firmware'),
+            ('Refresh restored package stamps', 'Refresh restored build stamps'),
+            ('Refresh restored build stamps', 'Compile firmware'),
+            ('Compile firmware', 'Verify package build dirs before cache save'),
+            ('Compile firmware', 'Write cache fingerprint metadata'),
+            ('Verify package build dirs before cache save', 'Save libcronet + sing-box package builds'),
+            ('Write cache fingerprint metadata', 'Save framework probe'),
+            ('Save libcronet + sing-box package builds', 'Prune old cache entries'),
+            ("Generate per-device config", 'Restore cached libcronet + sing-box builds'),
+        ]
+        bad_order = []
+        for a_name, b_name in constraints:
+            try:
+                if self.idx(a_name) >= self.idx(b_name):
+                    bad_order.append(f'{a_name} must precede {b_name}')
+            except KeyError as e:
+                bad_order.append(str(e))
+        compile_idx = self.idx('Compile firmware')
+        for s in saves:
+            if s and self.steps.index(s) <= compile_idx:
+                bad_order.append(f'save step {s.get("name")} must come after Compile firmware')
+        a.check(not bad_order, 'cache steps run in a valid dependency order', '; '.join(bad_order))
+
+        # config generator enables ccache devel + defconfig before fingerprints
+        cfg_run = self.step('Generate per-device config')['run']
+        a.check('CONFIG_DEVEL=y' in cfg_run and 'CONFIG_CCACHE=y' in cfg_run and 'make defconfig' in cfg_run,
+                'config generator enables DEVEL+CCACHE and runs defconfig')
+
+        # Package cache key inputs and guards present in embedded Python
+        pkgfp_step = self.step('Compute package cache key')
+        pkgfp_py = extract_python_blocks(pkgfp_step['run'])[0]
+        for tree in ('feeds/packages/libs/libcronet', 'feeds/packages/net/sing-box',
+                     'feeds/packages/lang/golang', 'feeds/packages/devel/gn'):
+            a.check(tree in pkgfp_py, f'package fingerprint hashes {tree}')
+        a.check('local_overrides' in pkgfp_py and 'package' in pkgfp_py,
+                'package fingerprint includes package/ override trees')
+        a.check('AUTOREMOVE' in pkgfp_py and 'pkg_cache_eligible' in pkgfp_py,
+                'package fingerprint disables cache when CONFIG_AUTOREMOVE is enabled')
+
+        # Refresh/verify steps contract
+        ref_step = self.step('Refresh restored package stamps')
+        ref_run = ref_step['run']
+        a.check(ref_step.get('id') == 'pkgrefresh', 'refresh step id is pkgrefresh')
+        a.check('incomplete=true' in ref_run and 'incomplete=false' in ref_run,
+                'refresh step reports incomplete snapshots as step output')
+        a.check('touch -h' in ref_run,
+                'refresh step uses touch -h (does not follow symlinks)')
+        a.check('actions/caches' in ref_run and 'DELETE' in ref_run,
+                'refresh step self-heals incomplete snapshots by deleting the corrupt cache entry')
+        a.check('GITHUB_TOKEN' in str(ref_step.get('env', {})),
+                'refresh step can authenticate against the caches API')
+        ver_step = self.step('Verify package build dirs before cache save')
+        a.check(ver_step.get('id') == 'pkgverify', 'verify step id is pkgverify')
+        a.check('ready=true' in ver_step['run'] and 'ready=false' in ver_step['run'],
+                'verify step reports readiness as step output')
+
+        # Readable scripts for behaviour simulations
+        self.scripts = {
+            'fingerprints': extract_python_blocks(self.step('Compute cache fingerprints')['run'])[0],
+            'normalize': extract_python_blocks(self.step('Normalize source timestamps')['run'])[0],
+            'pkgkey': pkgfp_py,
+            'invalidate': self.step('Invalidate stale cache layers')['run'],
+            'refresh_pkg': ref_run,
+            'refresh_build': self.step('Refresh restored build stamps')['run'],
+            'prune': prune_py,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Behaviour simulations
+# ---------------------------------------------------------------------------
+
+PKG_CFG_BASE = '''CONFIG_TARGET_rtl9617c=y
+CONFIG_TARGET_MULTI_PROFILE=y
+CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1500_h10_2p5g=y
+CONFIG_ARCH="aarch64"
+CONFIG_ARCH_64BIT=y
+CONFIG_CPU_TYPE="cortex-a53"
+CONFIG_USE_MUSL=y
+CONFIG_USE_LTO=y
+CONFIG_USE_GC_SECTIONS=y
+CONFIG_USE_SSTRIP=y
+CONFIG_DEBUG=y
+CONFIG_EXTRA_OPTIMIZATION="-Os"
+CONFIG_STRIP_ARGS="--strip-all"
+CONFIG_PKG_ASLR_PIE_REGULAR=y
+CONFIG_PKG_RELRO_FULL=y
+CONFIG_GOLANG_SPECTRE=y
+CONFIG_HOST_EXTRA_CFLAGS="-O1"
+CONFIG_IPV6=y
+CONFIG_SING_BOX_BUILD_NAIVE_OUTBOUND=y
+CONFIG_SING_BOX_TINY_BUILD_QUIC=y
+CONFIG_PACKAGE_libcronet=y
+CONFIG_PACKAGE_sing-box=y
+CONFIG_PACKAGE_luci-app-other=y
+CONFIG_LUCI_LANG_zh_Hans=y
+CONFIG_CCACHE=y
+CONFIG_DEVEL=y
+'''
+
+PKG_TREES = [
+    'feeds/packages/libs/libcronet',
+    'feeds/packages/net/sing-box',
+    'feeds/packages/lang/golang',
+    'feeds/packages/devel/gn',
+]
+
+
+def make_pkg_fixture(root: str) -> None:
+    for t in PKG_TREES:
+        write_file(os.path.join(root, t, 'Makefile'), f'PKG_NAME:={t.split("/")[-1]}\n')
+    write_file(os.path.join(root, '.config'), PKG_CFG_BASE)
+
+
+def run_pkg_key(code_path: str, root: str, fw='fw1', host='h1', tc='tc1'):
+    out = os.path.join(root, 'gh_output.txt')
+    if os.path.exists(out):
+        os.remove(out)
+    env = dict(os.environ, FW_FP=fw, HOST_FP=host, TC_FP=tc, GITHUB_OUTPUT=out)
+    r = subprocess.run([sys.executable, code_path], cwd=root, env=env,
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(f'pkg key script failed rc={r.returncode}\nSTDOUT:{r.stdout}\nSTDERR:{r.stderr}')
+    data = parse_github_output(out)
+    # also parse printed fingerprint for cross-check
+    m = re.search(r'package cache fingerprint: ([0-9a-f]+)', r.stdout)
+    if m and data.get('pkg_fp') != m.group(1):
+        raise RuntimeError('printed pkg_fp differs from GITHUB_OUTPUT')
+    return data
+
+
+def sim_package_key(a: Auditor, code: str, parent: str) -> None:
+    a.section('Simulation: package cache key')
+    script = os.path.join(parent, 'pkgkey_step.py')
+    write_file(script, code)
+    root = os.path.join(parent, 'pkgroot')
+    make_pkg_fixture(root)
+
+    base = run_pkg_key(script, root)
+    base2 = run_pkg_key(script, root)
+    k0 = base.get('pkg_fp', '')
+    a.check(bool(k0) and base.get('pkg_cache_eligible') == 'true',
+            'base fixture yields fingerprint and eligible=true', str(base))
+    a.check(base == base2, 'same inputs produce identical fingerprint')
+
+    # Content mutations in each tree must change key
+    for t in PKG_TREES:
+        p = os.path.join(root, t, 'Makefile')
+        with open(p, 'a', encoding='utf-8') as f:
+            f.write('# mutation\n')
+        k = run_pkg_key(script, root)['pkg_fp']
+        a.check(k != k0, f'change in {t} changes key')
+        make_pkg_fixture(root)
+
+    # Symlink target mutation (skip only where symlinks are unavailable)
+    try:
+        link = os.path.join(root, 'feeds/packages/net/sing-box/link.sh')
+        os.symlink('Makefile', link)
+        k1 = run_pkg_key(script, root)['pkg_fp']
+        write_file(os.path.join(root, 'feeds/packages/net/sing-box/other.sh'), 'echo x\n')
+        os.remove(link)
+        os.symlink('other.sh', link)
+        k2 = run_pkg_key(script, root)['pkg_fp']
+        os.remove(link)
+        k3 = run_pkg_key(script, root)['pkg_fp']
+        a.check(k1 != k0 and k2 != k1 and k3 == k0,
+                'symlink presence/target is hashed and removal restores key')
+    except OSError as e:
+        a.skip('symlink hashing test', str(e))
+
+    # .git file is ignored
+    write_file(os.path.join(root, 'feeds/packages/net/sing-box/.git'), 'gitdir: /nowhere\n')
+    a.check(run_pkg_key(script, root)['pkg_fp'] == k0, '.git metadata file is ignored')
+    os.remove(os.path.join(root, 'feeds/packages/net/sing-box/.git'))
+
+    # Local package/ override trees
+    write_file(os.path.join(root, 'package/other-app/Makefile'), 'x\n')
+    a.check(run_pkg_key(script, root)['pkg_fp'] == k0, 'unrelated package/ dir does not change key')
+    write_file(os.path.join(root, 'package/feeds/packages/net/sing-box/Makefile'), 'x\n')
+    a.check(run_pkg_key(script, root)['pkg_fp'] == k0, 'package/feeds symlink tree is ignored')
+    ov = os.path.join(root, 'package/net/sing-box/Makefile')
+    write_file(ov, 'PKG_NAME:=sing-box\n')
+    kov = run_pkg_key(script, root)['pkg_fp']
+    a.check(kov != k0, 'local package/ override for sing-box changes key')
+    with open(ov, 'a', encoding='utf-8') as f:
+        f.write('# change\n')
+    a.check(run_pkg_key(script, root)['pkg_fp'] != kov, 'content change inside local override changes key')
+    shutil.rmtree(os.path.join(root, 'package'))
+
+    # .config sensitivity
+    cfg = os.path.join(root, '.config')
+    mutations = [
+        ('CONFIG_USE_LTO=y', '# CONFIG_USE_LTO is not set'),
+        ('CONFIG_USE_GC_SECTIONS=y', '# CONFIG_USE_GC_SECTIONS is not set'),
+        ('CONFIG_EXTRA_OPTIMIZATION="-Os"', 'CONFIG_EXTRA_OPTIMIZATION="-O2"'),
+        ('CONFIG_STRIP_ARGS="--strip-all"', 'CONFIG_STRIP_ARGS="--strip-unneeded"'),
+        ('CONFIG_PKG_ASLR_PIE_REGULAR=y', '# CONFIG_PKG_ASLR_PIE_REGULAR is not set'),
+        ('CONFIG_GOLANG_SPECTRE=y', 'CONFIG_GOLANG_SPECTRE=n'),
+        ('CONFIG_SING_BOX_BUILD_NAIVE_OUTBOUND=y', '# CONFIG_SING_BOX_BUILD_NAIVE_OUTBOUND is not set'),
+        ('CONFIG_PACKAGE_sing-box=y', 'CONFIG_PACKAGE_sing-box=n'),
+        ('CONFIG_CCACHE=y', '# CONFIG_CCACHE is not set'),
+        ('CONFIG_DEVEL=y', '# CONFIG_DEVEL is not set'),
+        ('CONFIG_HOST_EXTRA_CFLAGS="-O1"', 'CONFIG_HOST_EXTRA_CFLAGS="-O2"'),
+        ('CONFIG_IPV6=y', '# CONFIG_IPV6 is not set'),
+    ]
+    for old, new in mutations:
+        write_file(cfg, PKG_CFG_BASE.replace(old, new))
+        k = run_pkg_key(script, root)['pkg_fp']
+        a.check(k != k0, f'config change {old.split("=")[0]} changes key')
+        make_pkg_fixture(root)
+
+    # Unrelated config lines must not invalidate the cache
+    write_file(cfg, PKG_CFG_BASE.replace('CONFIG_PACKAGE_luci-app-other=y', 'CONFIG_PACKAGE_luci-app-other=n')
+               + 'CONFIG_PACKAGE_luci-app-extra=y\n')
+    a.check(run_pkg_key(script, root)['pkg_fp'] == k0, 'unrelated CONFIG_PACKAGE_* change keeps key')
+    make_pkg_fixture(root)
+
+    # AUTOREMOVE disables the package cache; commented-out form stays equivalent
+    write_file(cfg, PKG_CFG_BASE + 'CONFIG_AUTOREMOVE=y\n')
+    res = run_pkg_key(script, root)
+    a.check(res.get('pkg_cache_eligible') == 'false', 'CONFIG_AUTOREMOVE=y disables package cache')
+    write_file(cfg, PKG_CFG_BASE + '# CONFIG_AUTOREMOVE is not set\n')
+    res = run_pkg_key(script, root)
+    a.check(res.get('pkg_cache_eligible') == 'true' and res.get('pkg_fp') == k0,
+            'commented-out CONFIG_AUTOREMOVE keeps cache eligible and key stable')
+    make_pkg_fixture(root)
+
+    # Framework / host / toolchain fingerprint changes must propagate
+    for label, kwargs in (('fw', {'fw': 'fw2'}), ('host', {'host': 'h2'}), ('tc', {'tc': 'tc2'})):
+        k = run_pkg_key(script, root, **kwargs)['pkg_fp']
+        a.check(k != k0, f'{label} fingerprint change invalidates package key')
+
+    # Missing source trees must not crash the step
+    empty = os.path.join(parent, 'pkgempty')
+    os.makedirs(empty, exist_ok=True)
+    write_file(os.path.join(empty, '.config'), PKG_CFG_BASE)
+    try:
+        res = run_pkg_key(script, empty)
+        a.check(bool(res.get('pkg_fp')) and res.get('pkg_cache_eligible') == 'true',
+                'missing feed trees still produce a fingerprint without crashing')
+    except Exception as e:
+        a.check(False, 'missing feed trees still produce a fingerprint without crashing', str(e))
+
+
+FP_FILES = {
+    'Makefile': 'all:\n',
+    'rules.mk': 'X=y\n',
+    'config/Config-build.in': '# build\n',
+    'config/Config-devel.in': '# devel\n',
+    'config/Config-kernel.in': '# kernel\n',
+    'scripts/config.guess': '#!/bin/sh\n',
+    'scripts/config.sub': '#!/bin/sh\n',
+    'scripts/config.rpath': '#!/bin/sh\n',
+    'scripts/timestamp.pl': '#!/usr/bin/perl\n',
+    'include/package.mk': 'pkg\n',
+    'include/other.mk': 'other\n',
+    'scripts/config/conf.c': 'int main(void){return 0;}\n',
+    'tools/cmake/Makefile': 'cmake\n',
+    'toolchain/gcc/Makefile': 'gcc\n',
+}
+
+
+def sim_fingerprints(a: Auditor, code: str, parent: str) -> None:
+    a.section('Simulation: framework/host/toolchain fingerprints')
+    script = os.path.join(parent, 'fp_step.py')
+    write_file(script, code)
+    root = os.path.join(parent, 'fproot')
+    for rel, content in FP_FILES.items():
+        write_file(os.path.join(root, rel), content)
+
+    def run():
+        out = os.path.join(root, 'fp_out.txt')
+        if os.path.exists(out):
+            os.remove(out)
+        r = run_python(code, root, {'GITHUB_OUTPUT': out})
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr or r.stdout)
+        return parse_github_output(out)
+
+    b = run()
+    a.check(b == run(), 'fingerprints are deterministic')
+    base = dict(b)
+
+    def mutate(rel, content='# changed\n'):
+        write_file(os.path.join(root, rel), content)
+        return run()
+
+    r = mutate('include/package.mk')
+    a.check(r['fw_fp'] != base['fw_fp'] and r['host_fp'] != base['host_fp'] and r['tc_fp'] != base['tc_fp'],
+            'include change propagates to fw, host and tc fingerprints')
+    write_file(os.path.join(root, 'include/package.mk'), FP_FILES['include/package.mk'])
+
+    new_inc = os.path.join(root, 'include/extra.mk')
+    write_file(new_inc, 'x\n')
+    r = run()
+    a.check(r['fw_fp'] != base['fw_fp'], 'new file under include/** changes fw fingerprint')
+    os.remove(new_inc)
+
+    r = mutate('scripts/config/conf.c', 'int main(void){return 1;}\n')
+    a.check(r['fw_fp'] != base['fw_fp'], 'scripts/config change changes fw fingerprint')
+    write_file(os.path.join(root, 'scripts/config/conf.c'), FP_FILES['scripts/config/conf.c'])
+
+    r = mutate('tools/cmake/Makefile')
+    a.check(r['fw_fp'] == base['fw_fp'] and r['host_fp'] != base['host_fp'] and r['tc_fp'] == base['tc_fp'],
+            'tools change changes only host fingerprint')
+    write_file(os.path.join(root, 'tools/cmake/Makefile'), FP_FILES['tools/cmake/Makefile'])
+
+    r = mutate('toolchain/gcc/Makefile')
+    a.check(r['fw_fp'] == base['fw_fp'] and r['host_fp'] == base['host_fp'] and r['tc_fp'] != base['tc_fp'],
+            'toolchain change changes only toolchain fingerprint')
+
+
+def sim_normalize(a: Auditor, code: str, parent: str) -> None:
+    a.section('Simulation: normalise source timestamps')
+    root = os.path.join(parent, 'normroot')
+    for rel, content in {
+        'a.txt': 'alpha\n',
+        'sub/b.txt': 'beta\n',
+        'build_dir/c.txt': 'gamma\n',
+        '.git/config': 'gitcfg\n',
+    }.items():
+        write_file(os.path.join(root, rel), content)
+    targets = ['a.txt', 'sub/b.txt']
+
+    def stamp_all(ts):
+        for dirpath, _, files in os.walk(root):
+            for fn in files:
+                os.utime(os.path.join(dirpath, fn), (ts, ts))
+
+    def run_norm():
+        r = run_python(code, root)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr or r.stdout)
+        return r
+
+    stamp_all(1_700_000_000)
+    run_norm()
+    first = {t: os.stat(os.path.join(root, t)).st_mtime_ns for t in targets}
+    a.check(all(int(1e9 * (BASE_EPOCH - 86400)) <= v < int(1e9 * (BASE_EPOCH + 4 * 365 * 86400))
+                for v in first.values()),
+            'content files get deterministic 2000-2002 timestamps', str(first))
+    a.check(abs(os.stat(os.path.join(root, 'build_dir/c.txt')).st_mtime -
+                1_700_000_000) < 1, 'build_dir files are skipped')
+    a.check(abs(os.stat(os.path.join(root, '.git/config')).st_mtime -
+                1_700_000_000) < 1, '.git files are skipped')
+
+    stamp_all(1_700_000_000)
+    run_norm()
+    second = {t: os.stat(os.path.join(root, t)).st_mtime_ns for t in targets}
+    a.check(first == second, 'normalisation is idempotent across runs')
+
+    write_file(os.path.join(root, 'a.txt'), 'alpha changed\n')
+    os.utime(os.path.join(root, 'a.txt'), (1_700_000_000, 1_700_000_000))
+    run_norm()
+    changed = os.stat(os.path.join(root, 'a.txt')).st_mtime_ns
+    a.check(changed != first['a.txt'], 'content change changes normalised timestamp')
+
+
+def sim_invalidate(a: Auditor, script: str, parent: str) -> None:
+    a.section('Simulation: invalidate stale cache layers')
+    markers = [
+        'build_dir/host/m',
+        'build_dir/hostpkg/m',
+        'staging_dir/host/m',
+        'staging_dir/hostpkg/m',
+        'build_dir/toolchain-x/m',
+        'staging_dir/toolchain-x/m',
+    ]
+
+    def run_case(name, fw_changed, tc_hit, host_hit):
+        root = os.path.join(parent, 'inv_' + name)
+        for m in markers:
+            write_file(os.path.join(root, m), 'x\n')
+        rendered = render(script, {
+            'steps.fwcheck.outputs.fw_changed': fw_changed,
+            'steps.tc_cache.outputs.cache-hit': tc_hit,
+            'steps.host_cache.outputs.cache-hit': host_hit,
+            'steps.tc_cache.outputs.cache-matched-key': 'toolchain-rtl9617c-v4-test',
+            'steps.host_cache.outputs.cache-matched-key': 'host-rtl9617c-v4-test',
+        })
+        r = run_bash(rendered, root)
+        if r.returncode != 0:
+            raise RuntimeError(f'invalidate script failed: {r.stdout}\n{r.stderr}')
+        return {m: os.path.exists(os.path.join(root, m)) for m in markers}
+
+    res = run_case('fw', 'true', 'false', 'false')
+    a.check(not any(res.values()), 'fw_changed clears host, hostpkg and toolchain layers', str(res))
+
+    res = run_case('tc', 'false', 'false', 'true')
+    a.check(all(res[m] for m in markers[:4]) and not any(res[m] for m in markers[4:]),
+            'toolchain miss clears only toolchain layers (host kept)', str(res))
+
+    res = run_case('hit', 'false', 'true', 'true')
+    a.check(all(res.values()), 'all-hit keeps every cache layer', str(res))
+
+
+def make_pkg_build_fixture(root: str) -> None:
+    ldir = os.path.join(root, 'build_dir/target-aarch64_cortex-a53_musl/libcronet-150.0.7871.63~72a06c9f')
+    sdir = os.path.join(root, 'build_dir/target-aarch64_cortex-a53_musl/sing-box-full/sing-box-1.14.9')
+    write_file(os.path.join(ldir, 'src/docs/README'), 'src\n')
+    write_file(os.path.join(ldir, '.pkgdir/libcronet/usr/lib/libcronet.so'), 'so\n')
+    write_file(os.path.join(ldir, '.pkgdir/libcronet.installed'), '')
+    for f in ('.prepared_abc_0', '.configured_xyz', '.built'):
+        write_file(os.path.join(ldir, f), '')
+    write_file(os.path.join(sdir, '.go_work/build/bin/sing-box'), 'bin\n')
+    write_file(os.path.join(sdir, '.go_work/build/src/github.com/sagernet/sing-box/main.go'), 'package main\n')
+    write_file(os.path.join(sdir, '.pkgdir/sing-box/usr/bin/sing-box'), 'bin\n')
+    write_file(os.path.join(sdir, '.pkgdir/sing-box/etc/sing-box/config.json'), '{}\n')
+    write_file(os.path.join(sdir, '.pkgdir/sing-box.installed'), '')
+    for f in ('.prepared_def_0', '.configured_abc', '.built'):
+        write_file(os.path.join(sdir, f), '')
+    # external symlink target must never be touched
+    write_file(os.path.join(root, 'external_target.txt'), 'outside\n')
+    os.utime(os.path.join(root, 'external_target.txt'), (1_700_000_000, 1_700_000_000))
+    try:
+        os.symlink(os.path.join(root, 'external_target.txt'),
+                   os.path.join(sdir, '.go_work/build/src/external_link'))
+        os.symlink('nowhere', os.path.join(sdir, '.go_work/build/src/dangling_link'))
+    except OSError:
+        pass
+
+
+def sim_refresh_pkg(a: Auditor, code: str, parent: str) -> None:
+    a.section('Simulation: refresh restored package stamps')
+    script_file = os.path.join(parent, 'refresh_pkg.sh')
+    write_file(script_file, code)
+
+    def set_old(root):
+        for dirpath, dirnames, files in os.walk(root, topdown=False):
+            for fn in files:
+                p = os.path.join(dirpath, fn)
+                if not os.path.islink(p):
+                    os.utime(p, (OLD_TS, OLD_TS))
+            for dn in dirnames:
+                p = os.path.join(dirpath, dn)
+                if not os.path.islink(p):
+                    os.utime(p, (OLD_TS, OLD_TS))
+
+    # --- normal hit ---
+    root = os.path.join(parent, 'refpkg_ok')
+    make_pkg_build_fixture(root)
+    set_old(os.path.join(root, 'build_dir'))
+    out = os.path.join(root, 'gh_out.txt')
+    r = run_bash(code, root, {'GITHUB_OUTPUT': out, 'PKG_FP': 'testfp'})
+    a.check(r.returncode == 0, 'normal hit refresh exits 0', r.stderr[:200])
+    a.check(parse_github_output(out).get('incomplete') == 'false',
+            'normal hit reports incomplete=false', str(parse_github_output(out)))
+    ldir = os.path.join(root, 'build_dir/target-aarch64_cortex-a53_musl/libcronet-150.0.7871.63~72a06c9f')
+    sdir = os.path.join(root, 'build_dir/target-aarch64_cortex-a53_musl/sing-box-full/sing-box-1.14.9')
+
+    def order_ok(d, label):
+        def ts(name):
+            return os.stat(os.path.join(d, name)).st_mtime_ns
+        prep = ts('.prepared_abc_0') if os.path.exists(os.path.join(d, '.prepared_abc_0')) else ts('.prepared_def_0')
+        vals = [prep, ts('.configured_xyz') if os.path.exists(os.path.join(d, '.configured_xyz')) else ts('.configured_abc'),
+                ts('.built'),
+                ts('.pkgdir/libcronet.installed') if os.path.exists(os.path.join(d, '.pkgdir/libcronet.installed'))
+                else ts('.pkgdir/sing-box.installed')]
+        a.check(all(vals[i] < vals[i + 1] for i in range(3)),
+                f'{label}: stamp order prepared < configured < built < pkgdir-installed', str(vals))
+
+    order_ok(ldir, 'libcronet')
+    order_ok(sdir, 'sing-box')
+    normal = os.path.join(ldir, 'src/docs/README')
+    mt = time.localtime(os.stat(normal).st_mtime)
+    a.check(mt.tm_year == 2000, 'non-stamp content mtime reset to 2000-01-01', str(mt))
+    pkg_payload = os.path.join(ldir, '.pkgdir/libcronet/usr/lib/libcronet.so')
+    a.check(abs(os.stat(pkg_payload).st_mtime - OLD_TS) < 1,
+            '.pkgdir payload mtime is preserved', str(os.stat(pkg_payload).st_mtime))
+    ext = os.path.join(root, 'external_target.txt')
+    a.check(abs(os.stat(ext).st_mtime - 1_700_000_000) < 1,
+            'touch -h does not modify symlink target mtime', str(os.stat(ext).st_mtime))
+
+    # --- incomplete snapshot: one package dir missing .built ---
+    root2 = os.path.join(parent, 'refpkg_bad')
+    make_pkg_build_fixture(root2)
+    ldir2 = os.path.join(root2, 'build_dir/target-aarch64_cortex-a53_musl/libcronet-150.0.7871.63~72a06c9f')
+    os.remove(os.path.join(ldir2, '.built'))
+    set_old(os.path.join(root2, 'build_dir'))
+    out2 = os.path.join(root2, 'gh_out.txt')
+    r2 = run_bash(code, root2, {'GITHUB_OUTPUT': out2, 'PKG_FP': 'testfp'})
+    a.check(r2.returncode == 0, 'incomplete snapshot refresh exits 0 (no hard failure)', r2.stderr[:200])
+    a.check(parse_github_output(out2).get('incomplete') == 'true',
+            'incomplete snapshot reports incomplete=true', str(parse_github_output(out2)))
+    a.check(not os.path.exists(ldir2), 'incomplete package directory is removed for clean rebuild')
+    sdir2 = os.path.join(root2, 'build_dir/target-aarch64_cortex-a53_musl/sing-box-full/sing-box-1.14.9')
+    a.check(os.path.isdir(sdir2), 'complete sibling package directory is kept')
+    a.check('no .built stamp under' in r2.stdout, 'incomplete snapshot logs a warning')
+
+    # --- cache hit with nothing restored ---
+    root3 = os.path.join(parent, 'refpkg_empty')
+    os.makedirs(root3, exist_ok=True)
+    out3 = os.path.join(root3, 'gh_out.txt')
+    r3 = run_bash(code, root3, {'GITHUB_OUTPUT': out3, 'PKG_FP': 'testfp'})
+    a.check(r3.returncode == 0 and 'no complete restored package dirs' in r3.stdout,
+            'empty restore logs warning instead of failing')
+    a.check(parse_github_output(out3).get('incomplete') == 'false',
+            'empty restore reports incomplete=false')
+
+
+def sim_refresh_build(a: Auditor, script: str, parent: str) -> None:
+    a.section('Simulation: refresh restored build stamps')
+    root = os.path.join(parent, 'refbuild')
+    dirs = {
+        'hostpkg_a': os.path.join(root, 'build_dir/host/pkg-a'),
+        'host_b': os.path.join(root, 'build_dir/host/pkg-b'),
+        'hostpkg_c': os.path.join(root, 'build_dir/hostpkg/pkg-c'),
+        'toolchain_d': os.path.join(root, 'build_dir/toolchain-a/gcc'),
+    }
+    for d in dirs.values():
+        os.makedirs(d, exist_ok=True)
+        for f in ('.prepared_abc_0', '.configured', '.built'):
+            write_file(os.path.join(d, f), '')
+        write_file(os.path.join(d, 'payload.c'), 'x\n')
+    write_file(os.path.join(root, 'staging_dir/host/stamp/.pkg-a_installed'), '')
+    write_file(os.path.join(root, 'staging_dir/hostpkg/stamp/.pkg-c_installed'), '')
+    write_file(os.path.join(root, 'staging_dir/toolchain-a/stamp/.gcc_installed'), '')
+    for dirpath, dirnames, files in os.walk(root, topdown=False):
+        for fn in files:
+            os.utime(os.path.join(dirpath, fn), (OLD_TS, OLD_TS))
+        for dn in dirnames:
+            os.utime(os.path.join(dirpath, dn), (OLD_TS, OLD_TS))
+
+    r = run_bash(script, root)
+    a.check(r.returncode == 0, 'build stamp refresh exits 0', r.stderr[:200])
+    max_prep = max_configured = 0
+    for d in dirs.values():
+        prep = os.stat(os.path.join(d, '.prepared_abc_0')).st_mtime_ns
+        conf = os.stat(os.path.join(d, '.configured')).st_mtime_ns
+        built = os.stat(os.path.join(d, '.built')).st_mtime_ns
+        payload = os.stat(os.path.join(d, 'payload.c')).st_mtime
+        a.check(prep < conf < built, f'{os.path.basename(d)}: prepared < configured < built',
+                f'{prep} {conf} {built}')
+        a.check(abs(payload - OLD_TS) < 1, f'{os.path.basename(d)}: payload mtime untouched')
+        max_prep = max(max_prep, prep)
+        max_configured = max(max_configured, conf)
+    installed_ts = [
+        os.stat(os.path.join(root, 'staging_dir/host/stamp/.pkg-a_installed')).st_mtime_ns,
+        os.stat(os.path.join(root, 'staging_dir/hostpkg/stamp/.pkg-c_installed')).st_mtime_ns,
+        os.stat(os.path.join(root, 'staging_dir/toolchain-a/stamp/.gcc_installed')).st_mtime_ns,
+    ]
+    a.check(all(t > max_configured for t in installed_ts) and min(installed_ts) > max_prep,
+            'installed stamps are refreshed after configured/built stamps', str(installed_ts))
+
+
+PRUNE_RUNNER = r'''
+import sys, types, json, os, importlib
+real_parse = importlib.import_module('urllib.parse')
+log_path = os.environ['FAKE_API_LOG']
+caches = json.loads(os.environ['FAKE_CACHES'])
+class Resp:
+    def __init__(self, data=None): self._data = data
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self):
+        return b'' if self._data is None else self._data
+class Request:
+    def __init__(self, url, method='GET', headers=None):
+        self.full_url = url; self.method = method; self.headers = headers or {}
+class FakeRequestModule(types.ModuleType):
+    def __init__(self):
+        super().__init__('urllib.request')
+        self.Request = Request
+    def urlopen(self, req, timeout=30):
+        with open(log_path, 'a') as f:
+            f.write(f"{req.method} {req.full_url}\n")
+        if req.method == 'DELETE':
+            return Resp()
+        if '/actions/caches?' in req.full_url:
+            return Resp(json.dumps({'actions_caches': caches}).encode())
+        raise RuntimeError('unexpected url ' + req.full_url)
+real_urllib = types.ModuleType('urllib')
+fake_req = FakeRequestModule()
+real_urllib.request = fake_req
+real_urllib.parse = real_parse
+sys.modules['urllib'] = real_urllib
+sys.modules['urllib.request'] = fake_req
+sys.modules['urllib.parse'] = real_parse
+code = open(sys.argv[1], encoding='utf-8').read()
+exec(compile(code, 'prune_step.py', 'exec'), {'__name__': '__main__'})
+'''
+
+
+def sim_prune(a: Auditor, code: str, parent: str) -> None:
+    a.section('Simulation: cache prune against fake GitHub API')
+    prune_file = os.path.join(parent, 'prune_step.py')
+    runner_file = os.path.join(parent, 'prune_runner.py')
+    write_file(prune_file, code)
+    write_file(runner_file, PRUNE_RUNNER)
+
+    def cache_entry(cid, key, minute):
+        return {
+            'id': cid,
+            'key': key,
+            'size_in_bytes': 1024 * 1024,
+            'created_at': f'2026-12-20T00:{minute:02d}:00Z',
+        }
+
+    # created_at increases with id (higher id = newer)
+    entries = [
+        cache_entry(1, 'host-rtl9617c-v2-legacy', 1),
+        cache_entry(2, 'ccache-rtl9617c-legacy', 2),
+        cache_entry(3, 'host-rtl9617c-v4-aaa', 3),
+        cache_entry(4, 'host-rtl9617c-v4-bbb', 4),
+        cache_entry(5, 'host-rtl9617c-v4-ccc', 5),
+        cache_entry(100, 'ccache-rtl9617c-v4-100', 6),
+        cache_entry(101, 'ccache-rtl9617c-v4-900', 7),
+        cache_entry(200, 'singboxpkg-rtl9617c-v4-olda', 8),
+        cache_entry(201, 'singboxpkg-rtl9617c-v4-oldb', 9),
+        cache_entry(202, 'singboxpkg-rtl9617c-v4-newc', 10),
+    ]
+
+    def run(run_id):
+        log = os.path.join(parent, f'prune_api_{run_id}.log')
+        if os.path.exists(log):
+            os.remove(log)
+        env = {
+            'GITHUB_TOKEN': 'test-token',
+            'GITHUB_REPOSITORY': 'owner/repo',
+            'GITHUB_RUN_ID': str(run_id),
+            'FAKE_API_LOG': log,
+            'FAKE_CACHES': json.dumps(entries),
+        }
+        r = run_python(open(runner_file, encoding='utf-8').read(), parent, env, args=[prune_file])
+        if r.returncode != 0:
+            raise RuntimeError(r.stdout + r.stderr)
+        deleted = set()
+        with open(log, encoding='utf-8') as f:
+            for line in f:
+                parts = line.strip().split(' ', 1)
+                if len(parts) == 2 and parts[0] == 'DELETE':
+                    deleted.add(int(parts[1].rsplit('/', 1)[-1]))
+        return deleted, r.stdout
+
+    deleted, stdout = run(900)
+    a.check(deleted == {1, 2, 3, 100, 200},
+            'prune deletes legacy keys, keeps 2 static/package snapshots and 1 rolling snapshot',
+            f'deleted={sorted(deleted)} stdout={stdout.strip()[:300]}')
+
+    deleted2, stdout2 = run(901)
+    a.check(deleted2 == {1, 2, 3, 200},
+            'rolling families are skipped when current run_id snapshot is not present',
+            f'deleted={sorted(deleted2)} stdout={stdout2.strip()[:300]}')
+
+
+
+def sim_refresh_delete(a: Auditor, refresh_run: str, parent: str) -> None:
+    """Exercise the incomplete-snapshot self-heal deletion against a fake API."""
+    a.section('Simulation: incomplete snapshot self-heal deletion')
+    blocks = extract_python_blocks(refresh_run)
+    if not blocks:
+        a.check(False, 'refresh step contains an embedded deletion script')
+        return
+    code_file = os.path.join(parent, 'refresh_delete.py')
+    runner_file = os.path.join(parent, 'refresh_delete_runner.py')
+    write_file(code_file, blocks[0])
+    write_file(runner_file, PRUNE_RUNNER)
+    key = 'singboxpkg-rtl9617c-v4-fp123'
+    log = os.path.join(parent, 'refresh_delete_api.log')
+    env = {
+        'GITHUB_TOKEN': 'test-token',
+        'GITHUB_REPOSITORY': 'owner/repo',
+        'PKG_FP': 'fp123',
+        'FAKE_API_LOG': log,
+        'FAKE_CACHES': json.dumps([
+            {'id': 76, 'key': 'singboxpkg-rtl9617c-v4-other'},
+            {'id': 77, 'key': key},
+        ]),
+    }
+    r = run_python(open(runner_file, encoding='utf-8').read(), parent, env, args=[code_file])
+    if r.returncode != 0:
+        a.check(False, 'self-heal deletion script runs', (r.stdout + r.stderr)[:300])
+        return
+    calls = []
+    if os.path.exists(log):
+        with open(log, encoding='utf-8') as f:
+            calls = [ln.strip() for ln in f if ln.strip()]
+    a.check(any(c.startswith('DELETE ') and c.endswith('/actions/caches/77') for c in calls),
+            'self-heal deletes only the matching incomplete package cache entry', str(calls))
+    a.check('deleted incomplete package cache entry' in r.stdout,
+            'self-heal logs the deleted entry', r.stdout.strip()[:200])
+
+
+# ---------------------------------------------------------------------------
+# Live cache inventory
+# ---------------------------------------------------------------------------
+
+def live_audit(a: Auditor, wa: WorkflowAudit, fams: dict, legacy: tuple) -> None:
+    import urllib.parse
+    import urllib.request
+
+    a.section('Live GitHub Actions cache inventory')
+    token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
+    repo = os.environ.get('GITHUB_REPOSITORY')
+    if not token or not repo:
+        a.check(False, 'GITHUB_TOKEN and GITHUB_REPOSITORY are required for --live')
+        return
+
+    def get_json(url):
+        req = urllib.request.Request(url, headers={
+            'Authorization': f'Bearer {token}',
+            'Accept': 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'cache-audit',
+        })
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.load(resp)
+
+    try:
+        caches, page = [], 1
+        while True:
+            d = get_json(f'https://api.github.com/repos/{repo}/actions/caches?per_page=100&page={page}')
+            items = d.get('actions_caches', [])
+            caches.extend(items)
+            if len(items) < 100:
+                break
+            page += 1
+    except Exception as e:
+        a.check(False, 'list GitHub Actions caches', str(e))
+        return
+
+    known = list(fams.keys()) + list(legacy)
+    unknown, by_fam, legacy_hits = [], {k: [] for k in fams}, []
+    total = 0
+    for c in caches:
+        key = c.get('key', '')
+        size = c.get('size_in_bytes') or 0
+        total += size
+        if any(key.startswith(p) for p in fams):
+            fam = next(p for p in fams if key.startswith(p))
+            by_fam[fam].append(c)
+        elif any(key.startswith(p) for p in legacy):
+            legacy_hits.append(c)
+        else:
+            unknown.append(c)
+
+    for fam in sorted(by_fam):
+        items = by_fam[fam]
+        sz = sum(i.get('size_in_bytes') or 0 for i in items) / 1048576
+        print(f"  {fam}: count={len(items)} size={sz:.1f}MB keys={[i['key'] for i in items]}")
+        if len(items) > fams[fam]:
+            print(f"  WARN {fam}: {len(items)} snapshots > keep={fams[fam]} (prune may not have run yet)")
+    if legacy_hits:
+        print(f"  WARN legacy keys still present: {[c['key'] for c in legacy_hits]}")
+    print(f"  total caches={len(caches)} size={total / 1073741824:.2f}GiB")
+
+    a.check(not unknown, 'all repository cache keys belong to known families',
+            str([c.get('key') for c in unknown]))
+    a.check(total <= 9.5 * 1024 ** 3, 'total cache usage below 9.5GiB safety threshold',
+            f'{total / 1073741824:.2f}GiB')
+    a.check(not legacy_hits, 'no legacy cache keys remain', str([c['key'] for c in legacy_hits]))
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--workflow', default='.github/workflows/release.yml')
+    ap.add_argument('--live', action='store_true', help='also audit live GitHub Actions caches')
+    ap.add_argument('--keep-temp', action='store_true')
+    args = ap.parse_args()
+
+    audit = Auditor()
+    if yaml is None:
+        print('PyYAML missing', file=sys.stderr)
+        return 2
+    try:
+        wa = WorkflowAudit(audit, args.workflow)
+        wa.run_checks()
+    except Exception as e:
+        print(f"FATAL: workflow audit could not run: {e}", file=sys.stderr)
+        return 1
+
+    parent = tempfile.mkdtemp(prefix='cache_audit_')
+    try:
+        sim_package_key(audit, wa.scripts['pkgkey'], parent)
+        sim_fingerprints(audit, wa.scripts['fingerprints'], parent)
+        sim_normalize(audit, wa.scripts['normalize'], parent)
+        sim_invalidate(audit, wa.scripts['invalidate'], parent)
+        sim_refresh_pkg(audit, wa.scripts['refresh_pkg'], parent)
+        sim_refresh_delete(audit, wa.scripts['refresh_pkg'], parent)
+        sim_refresh_build(audit, wa.scripts['refresh_build'], parent)
+        sim_prune(audit, wa.scripts['prune'], parent)
+        if args.live:
+            fams = extract_assignment(wa.scripts['prune'], 'FAMILIES')
+            legacy = extract_assignment(wa.scripts['prune'], 'LEGACY_FAMILIES')
+            live_audit(audit, wa, fams, legacy)
+    finally:
+        if args.keep_temp:
+            print(f"\nkept temp dir: {parent}")
+        else:
+            shutil.rmtree(parent, ignore_errors=True)
+
+    print(f"\nSUMMARY: passed={audit.passed} failed={len(audit.failed)} skipped={len(audit.skipped)}")
+    for name, detail in audit.failed:
+        print(f"  FAILED: {name}" + (f" -- {detail}" if detail else ''))
+    return 1 if audit.failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

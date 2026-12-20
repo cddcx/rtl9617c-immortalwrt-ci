@@ -606,11 +606,16 @@ jobs:
       # 若上游日后给 sing-box/libcronet 增加带 ABI_VERSION 的库依赖，其 .version 本轮新写入会比
       # 刷新的 .prepared 新 → make 重跑 prepare 并 rm -rf 包目录导致缓存失效（结果仍正确，仅耗时回退）。
       - name: Refresh restored package stamps
+        id: pkgrefresh
         if: steps.pkgcache.outputs.cache-hit == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PKG_FP: ${{ steps.pkgfp.outputs.pkg_fp }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           n=0
+          dirty=0
           for d in build_dir/target-*/libcronet-* build_dir/target-*/sing-box-*; do
             [ -d "$d" ] || continue
             B=""
@@ -622,6 +627,7 @@ jobs:
               # 避免残留 2000 时间戳文件造成状态不一致。
               echo "::warning::no .built stamp under $d; removing restored dir so the package rebuilds cleanly"
               rm -rf "$d"
+              dirty=1
               continue
             fi
             find "$B" -mindepth 1 -path "$B/.pkgdir" -prune -o \
@@ -637,6 +643,41 @@ jobs:
             n=$((n+1))
           done
           echo "refreshed package dirs: $n"
+          if [ "$dirty" -eq 1 ]; then
+            echo "incomplete=true" >> "$GITHUB_OUTPUT"
+            # 自愈：残缺快照若不删除，之后每次命中都会被回退——Save 步因
+            # cache-hit=='true' 被跳过，永远无法写回完整快照。命中后立即删除该 key 的缓存条目，
+            # 本轮重编完成后由 Save 步重新写入。
+            python3 - <<'PY' || echo "::warning::failed to delete incomplete package cache entry (next run may hit it again)"
+          import json, os, urllib.parse, urllib.request
+          token = os.environ.get('GITHUB_TOKEN', '')
+          repo = os.environ.get('GITHUB_REPOSITORY', '')
+          fp = os.environ.get('PKG_FP', '')
+          key = f"singboxpkg-rtl9617c-v4-{fp}"
+          if token and repo and fp:
+              api = f"https://api.github.com/repos/{repo}/actions/caches"
+              headers = {
+                  'Authorization': f'Bearer {token}',
+                  'Accept': 'application/vnd.github+json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'cache-prune',
+              }
+              q = urllib.parse.urlencode({'key': key})
+              req = urllib.request.Request(f'{api}?{q}', headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.load(resp)
+              for c in data.get('actions_caches', []):
+                  if c.get('key') == key:
+                      dreq = urllib.request.Request(f"{api}/{c['id']}", method='DELETE', headers=headers)
+                      with urllib.request.urlopen(dreq, timeout=30):
+                          pass
+                      print(f"deleted incomplete package cache entry {key} (id={c['id']})")
+          else:
+              print("incomplete package cache detected (deletion skipped: missing token/repo/key)")
+          PY
+          else
+            echo "incomplete=false" >> "$GITHUB_OUTPUT"
+          fi
           if [ "$n" -eq 0 ]; then
             echo "::warning::package cache hit but no complete restored package dirs found; both packages will be rebuilt from scratch"
           fi
@@ -744,6 +785,38 @@ jobs:
           echo "--- staging_dir/target entries (top 15) ---"
           du -sh staging_dir/target-*/* 2>/dev/null | sort -h | tail -15 || true
 
+      # 保存前校验：仅当待缓存包目录完整（含 .built 与 .pkgdir/*.installed）才保存，
+      # 避免残缺目录被写入不可变 key 后再也无法覆盖。
+      - name: Verify package build dirs before cache save
+        id: pkgverify
+        run: |
+          set -euo pipefail
+          ok=0
+          bad=0
+          for d in build_dir/target-*/libcronet-* build_dir/target-*/sing-box-*; do
+            [ -d "$d" ] || continue
+            B=""
+            for cand in "$d" "$d"/*; do
+              if [ -f "$cand/.built" ] && [ -n "$(find "$cand/.pkgdir" -maxdepth 1 -name '*.installed' -print -quit 2>/dev/null)" ]; then
+                B="$cand"
+                break
+              fi
+            done
+            if [ -n "$B" ]; then
+              ok=$((ok + 1))
+              echo "  complete: $B"
+            else
+              bad=$((bad + 1))
+              echo "::warning::incomplete package build dir, will not be cached: $d"
+            fi
+          done
+          if [ "$ok" -gt 0 ] && [ "$bad" -eq 0 ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "package build dirs: complete=$ok incomplete=$bad"
+
       # 编译成功后才写入当前 FW_FP（仅 main）：缓存 save 步随 `.ci-meta` 落盘；
       # 失败/取消不写入、不保存任何缓存，避免半成品污染下次构建。
       - name: Write cache fingerprint metadata
@@ -807,12 +880,12 @@ jobs:
           path: dl/go-mod-cache
           key: gomod-rtl9617c-v4-${{ github.run_id }}
 
-      # 包级缓存：仅 main 构建成功且本轮未命中（冷编产出）时保存；
-      # 命中轮跳过保存，避免重复写同名 key 报错。
+      # 包级缓存：仅 main 构建成功、未命中（冷编产出）或本轮检测到残缺快照并已删除重建时保存；
+      # 完整命中轮跳过保存，避免重复写同名 key 报错。保存前由 Verify 步确认目录完整。
       # continue-on-error：缓存保存失败（如并发同 key 冲突、服务端错误）不应让已成功的
       # 固件构建判为失败，否则会跳过产物收集与 Release 发布。
       - name: Save libcronet + sing-box package builds
-        if: success() && github.ref == 'refs/heads/main' && steps.pkgfp.outputs.pkg_cache_eligible != 'false' && steps.pkgcache.outputs.cache-hit != 'true'
+        if: success() && github.ref == 'refs/heads/main' && steps.pkgfp.outputs.pkg_cache_eligible != 'false' && steps.pkgverify.outputs.ready == 'true' && (steps.pkgcache.outputs.cache-hit != 'true' || steps.pkgrefresh.outputs.incomplete == 'true')
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
