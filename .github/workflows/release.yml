@@ -100,6 +100,12 @@ jobs:
       # 6) Prune 同时删除历史 sha / v1~v3 旧 key，释放已被旧快照占掉的配额。
       # 7) pkgbuild 仍不整体缓存（旧方案实测压缩后 16.1GB，远超 10GB 配额）；
       #    先由 Cache size diagnostics 的 du 实测目标层各目录大小，再定 v5 分层策略。
+      # 8) 包级缓存（v4 增补）：libcronet + sing-box 两包串行占编译步骤约 72%
+      #    （libcronet ~53m → sing-box ~83m），单独缓存其完整 build_dir 包目录（含
+      #    .prepared/.configured/.built/.pkgdir 及包内构建产物，共约 1.6GB 未压缩）。
+      #    key 为内容指纹（fw/host/tc 指纹 + 两包与 golang/gn 源码树 + 相关 .config 项），
+      #    仅精确命中时还原；还原后刷新包戳顺序使 make 跳过两包编译，再由原流程执行
+      #    快速的 InstallDev/apk 打包/rootfs/镜像步骤。仅 main 成功且未命中时保存。
       - name: Compute cache fingerprints
         id: fp
         run: |
@@ -439,6 +445,62 @@ jobs:
           make defconfig
           grep -E "CONFIG_TARGET_|CONFIG_PACKAGE_(luci|mosdns|smartdns|v2ray)" .config | head -30
 
+      # ===== v4 包级缓存：libcronet + sing-box 整包产物（key 为内容指纹）=====
+      # 覆盖两包完整 build_dir 目录（含构建戳、.pkgdir、libcronet.so、sing-box 二进制）。
+      # 指纹包含：框架/host/toolchain 指纹 + 两包源码树 + 直接影响构建的 golang/gn 树
+      # + .config 中相关开关（SING_BOX*、CCACHE、TARGET_*/ARCH/CPU_TYPE 等）。
+      # 任一变化 → 新 key（miss 后冷编并重新保存新快照），不会错误复用旧产物。
+      - name: Compute package cache key
+        id: pkgfp
+        env:
+          FW_FP: ${{ steps.fp.outputs.fw_fp }}
+          HOST_FP: ${{ steps.fp.outputs.host_fp }}
+          TC_FP: ${{ steps.fp.outputs.tc_fp }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, re
+
+          def add_tree(h, top):
+              for dirpath, dirnames, filenames in os.walk(top, topdown=True):
+                  dirnames[:] = sorted(d for d in dirnames if d != '.git')
+                  for name in sorted(filenames):
+                      p = os.path.join(dirpath, name)
+                      if os.path.isfile(p) and not os.path.islink(p):
+                          h.update(b'F')
+                          h.update(p.replace(os.sep, '/').encode())
+                          h.update(b'\0')
+                          with open(p, 'rb') as f:
+                              for chunk in iter(lambda: f.read(1 << 20), b''):
+                                  h.update(chunk)
+
+          h = hashlib.sha256()
+          h.update(f"fw={os.environ['FW_FP']}\nhost={os.environ['HOST_FP']}\ntc={os.environ['TC_FP']}\n".encode())
+          for tree in [
+              'feeds/packages/libs/libcronet',
+              'feeds/packages/net/sing-box',
+              'feeds/packages/lang/golang',
+              'feeds/packages/devel/gn',
+          ]:
+              h.update(f'T {tree}\n'.encode())
+              if os.path.isdir(tree):
+                  add_tree(h, tree)
+          cfg_re = re.compile(
+              r'^CONFIG_(SING_BOX[^=]*|CCACHE|DEVEL|USE_APK|AUTOREMOVE|'
+              r'TARGET_[^=]*|ARCH|CPU_TYPE|ARCH_PACKAGES|TARGET_ARCH_PACKAGES|'
+              r'OPTIMIZATION|TARGET_OPTIMIZATION|GCC_[^=]*|TOOLCHAIN[^=]*|'
+              r'MUSL[^=]*|LIBC[^=]*|BINUTILS[^=]*|SOFT_FLOAT|HAS_FPU|NOMMU|'
+              r'EXTERNAL_TOOLCHAIN[^=]*|PACKAGE_(?:libcronet|sing-box)[^=]*)=.*$')
+          cfg = []
+          if os.path.isfile('.config'):
+              with open('.config', encoding='utf-8', errors='replace') as f:
+                  cfg = [ln.strip() for ln in f if cfg_re.match(ln.strip())]
+          h.update(('\n'.join(sorted(cfg)) + '\n').encode())
+          pkg_fp = h.hexdigest()[:24]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'pkg_fp={pkg_fp}\n')
+          print(f"package cache fingerprint: {pkg_fp} (cfg_lines={len(cfg)})")
+          PY
+
       # ===== P0 诊断：编译前探测 Go 实际使用的缓存目录 =====
       - name: Probe Go cache paths (diagnostic)
         run: |
@@ -456,6 +518,64 @@ jobs:
           echo "=== make -n dry-run env probe ==="
           timeout 180 make -n package/feeds/packages/net/sing-box/compile V=s 2>/dev/null \
             | grep -oE '(GOCACHE|GOMODCACHE)=[^ "\\]+' | sort -u | head -10 || true
+
+      # 仅精确 key 命中才还原（无 restore-keys 回退，避免跨配置/跨上游复用）。
+      # 还原的整包 build_dir 目录经下一步重排时间戳后，make 判定两包均已构建完成。
+      - name: Restore cached libcronet + sing-box builds
+        id: pkgcache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            build_dir/target-*/libcronet-*
+            build_dir/target-*/sing-box-*
+          key: singboxpkg-rtl9617c-v4-${{ steps.pkgfp.outputs.pkg_fp }}
+
+      - name: Package cache diagnostics (after restore)
+        run: |
+          set +e
+          echo "=== package cache state ==="
+          echo "key: singboxpkg-rtl9617c-v4-${{ steps.pkgfp.outputs.pkg_fp }}"
+          echo "cache-hit: ${{ steps.pkgcache.outputs.cache-hit }}"
+          echo "matched-key: ${{ steps.pkgcache.outputs.cache-matched-key }}"
+          du -sh build_dir/target-*/libcronet-* build_dir/target-*/sing-box-* 2>/dev/null || true
+          find build_dir/target-* -maxdepth 3 \
+            \( -name '.prepared*' -o -name '.configured*' -o -name '.built' -o -name '*.installed' \) \
+            -printf '%TY-%Tm-%Td %TH:%TM:%TS %p\n' 2>/dev/null | sort | tail -20
+
+      # 还原后的包目录时间戳重排：普通内容统一置 2000-01-01（早于归一化后的包源码
+      # 2000~2002 与新鲜戳），再按 prepared → configured → built → .pkgdir/installed
+      # 严格递增刷新（每层 sleep 1），使 rdep/timestamp.pl 判定无需重编。
+      # .pkgdir 内容保持原 mtime（rdep 本身排除 .pkgdir）。
+      - name: Refresh restored package stamps
+        if: steps.pkgcache.outputs.cache-hit == 'true'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          n=0
+          for d in build_dir/target-*/libcronet-* build_dir/target-*/sing-box-*; do
+            [ -d "$d" ] || continue
+            B=""
+            for cand in "$d" "$d"/*; do
+              if [ -f "$cand/.built" ]; then B="$cand"; break; fi
+            done
+            if [ -z "$B" ]; then
+              echo "  warn: no .built stamp under $d (will rebuild)"
+              continue
+            fi
+            find "$B" -mindepth 1 -path "$B/.pkgdir" -prune -o \
+              \( -name '.prepared*' -o -name '.configured*' -o -name '.built' -o -name '*.installed' \) -prune -o \
+              -exec touch -d '2000-01-01 00:00:00' {} + 2>/dev/null || true
+            c=0; for f in "$B"/.prepared*; do touch "$f"; c=$((c+1)); done; echo "  $B: prepared=$c"
+            sleep 1
+            c=0; for f in "$B"/.configured*; do touch "$f"; c=$((c+1)); done; echo "  $B: configured=$c"
+            sleep 1
+            touch "$B/.built"; echo "  $B: built=1"
+            sleep 1
+            c=0; for f in "$B"/.pkgdir/*.installed; do touch "$f"; c=$((c+1)); done; echo "  $B: pkgdir-installed=$c"
+            n=$((n+1))
+          done
+          echo "refreshed package dirs: $n"
+          if [ "$n" -eq 0 ]; then echo "::error::package cache hit but no restored package dirs found"; exit 1; fi
 
       # 还原缓存里的构建戳保持 main 构建时的相对顺序；再按依赖顺序把它们逐层刷新为当前时间
       # （prepared → configured → built → installed，每层 sleep 1 保证严格递增），确保 stamp
@@ -617,6 +737,17 @@ jobs:
           path: dl/go-mod-cache
           key: gomod-rtl9617c-v4-${{ github.run_id }}
 
+      # 包级缓存：仅 main 构建成功且本轮未命中（冷编产出）时保存；
+      # 命中轮跳过保存，避免重复写同名 key 报错。
+      - name: Save libcronet + sing-box package builds
+        if: success() && github.ref == 'refs/heads/main' && steps.pkgcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            build_dir/target-*/libcronet-*
+            build_dir/target-*/sing-box-*
+          key: singboxpkg-rtl9617c-v4-${{ steps.pkgfp.outputs.pkg_fp }}
+
       - name: Upload build logs on failure
         if: failure()
         uses: actions/upload-artifact@v6
@@ -681,6 +812,8 @@ jobs:
               'ccache-rtl9617c-v4-': 1,
               'gobuild-rtl9617c-v4-': 1,
               'gomod-rtl9617c-v4-': 1,
+              # 包级缓存（libcronet + sing-box）：内容寻址，最多留 2 份（旧配置回滚用）
+              'singboxpkg-rtl9617c-v4-': 2,
           }
           V4_PREFIXES = tuple(FAMILIES.keys())
           LEGACY_FAMILIES = (
