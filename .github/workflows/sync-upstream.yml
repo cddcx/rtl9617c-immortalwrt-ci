@@ -193,7 +193,7 @@ jobs:
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
               "https://api.github.com/repos/${{ github.repository }}/actions/workflows/release.yml/dispatches" \
-              -d '{"ref":"main","inputs":{"upload_release":"true"}}') || HTTP_CODE=000
+              -d '{"ref":"main","inputs":{"upload_release":"true","from_upstream_sync":"true"}}') || HTTP_CODE=000
             echo "attempt $i dispatch http_code=$HTTP_CODE"
             [ "$HTTP_CODE" = "204" ] && exit 0
             echo "--- response body ---"

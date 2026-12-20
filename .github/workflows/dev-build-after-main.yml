@@ -1,6 +1,7 @@
 name: Dev Build After Main
 
-# main 的正式构建（Build Firmware Release）成功后，自动触发 dev 极简版构建。
+# 仅当 main 的正式构建（Build Firmware Release）由“上游自动同步”（Sync Upstream）触发并成功后，
+# 才自动触发 dev 极简版构建；手动 push main、Actions 页手动 dispatch 正式构建均不联动 dev。
 #
 # 为什么不随 04:00 的 Sync Upstream 立刻触发：
 #   - dev 构建只读复用 main 的 ccache / toolchain / host 缓存；
@@ -10,6 +11,9 @@ name: Dev Build After Main
 #
 # GITHUB_TOKEN 触发的 push 不会触发其他 workflow，因此这里用 workflow_dispatch API 显式触发；
 # workflow_run 只在默认分支 (main) 的工作流文件上生效。
+# 识别方式：Sync Upstream dispatch main 构建时传 inputs.from_upstream_sync=true，
+# release.yml 的 run-name 据此追加 ' (upstream-sync)' 标记；这里同时校验事件类型与标题，
+# 避免手动 dispatch（默认 from_upstream_sync=false）或普通 push 误触发。
 on:
   workflow_run:
     workflows: ["Build Firmware Release"]
@@ -22,7 +26,11 @@ permissions:
 
 jobs:
   dispatch-dev:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.display_title == 'Build Firmware Release (upstream-sync)'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
