@@ -464,14 +464,32 @@ jobs:
               for dirpath, dirnames, filenames in os.walk(top, topdown=True):
                   dirnames[:] = sorted(d for d in dirnames if d != '.git')
                   for name in sorted(filenames):
+                      if name == '.git':
+                          continue
                       p = os.path.join(dirpath, name)
-                      if os.path.isfile(p) and not os.path.islink(p):
+                      rel = p.replace(os.sep, '/')
+                      if os.path.islink(p):
+                          h.update(b'L')
+                          h.update(rel.encode())
+                          h.update(b'\0')
+                          h.update(os.readlink(p).replace(os.sep, '/').encode())
+                          h.update(b'\0')
+                      elif os.path.isfile(p):
                           h.update(b'F')
-                          h.update(p.replace(os.sep, '/').encode())
+                          h.update(rel.encode())
                           h.update(b'\0')
                           with open(p, 'rb') as f:
                               for chunk in iter(lambda: f.read(1 << 20), b''):
                                   h.update(chunk)
+                  for d in dirnames:
+                      p = os.path.join(dirpath, d)
+                      if os.path.islink(p):
+                          rel = p.replace(os.sep, '/')
+                          h.update(b'L')
+                          h.update(rel.encode())
+                          h.update(b'\0')
+                          h.update(os.readlink(p).replace(os.sep, '/').encode())
+                          h.update(b'\0')
 
           h = hashlib.sha256()
           h.update(f"fw={os.environ['FW_FP']}\nhost={os.environ['HOST_FP']}\ntc={os.environ['TC_FP']}\n".encode())
@@ -484,15 +502,15 @@ jobs:
               h.update(f'T {tree}\n'.encode())
               if os.path.isdir(tree):
                   add_tree(h, tree)
-          # .config 中影响这两包（含 cgo/Go 编译与 strip/PIE/加固标志）的开关：
-          # PKG_* = 加固/ASLR PIE/RELRO/FORTIFY 等；GOLANG_* = spectre/缓存等；DEBUG/STRIP 影响优化与 strip。
+          # .config 中影响这两包（含 cgo/Go 编译、strip/PIE/加固、LTO/gc-sections、
+          # 优化/额外编译选项、工具链与 libc/架构等）的开关：按前缀族统一覆盖，避免逐个枚举漏项。
+          # 注意：不含 CONFIG_PACKAGE_<其它包>，因此无关包的增删不会让本缓存失效。
           cfg_re = re.compile(
-              r'^CONFIG_(SING_BOX[^=]*|CCACHE|DEVEL|USE_APK|AUTOREMOVE|'
-              r'TARGET_[^=]*|ARCH|CPU_TYPE|ARCH_PACKAGES|TARGET_ARCH_PACKAGES|'
-              r'OPTIMIZATION|TARGET_OPTIMIZATION|GCC_[^=]*|TOOLCHAIN[^=]*|'
-              r'MUSL[^=]*|LIBC[^=]*|BINUTILS[^=]*|SOFT_FLOAT|HAS_FPU|NOMMU|'
-              r'PKG_[^=]*|GOLANG_[^=]*|DEBUG|USE_SSTRIP|SSTRIP[^=]*|USE_STRIP|NO_STRIP|'
-              r'EXTERNAL_TOOLCHAIN[^=]*|PACKAGE_(?:libcronet|sing-box)[^=]*)=.*$')
+              r'^CONFIG_(SING_BOX|GOLANG_|TARGET_|PKG_|USE_|EXTRA_|EXTERNAL_TOOLCHAIN|'
+              r'ARCH|CPU_|HOST_|BUILD_|STRIP|SSTRIP|NO_STRIP|REPRODUCIBLE|IPV6|DEBUG|'
+              r'OPTIMIZE_|LTO|GC_|GCC_|BINUTILS|TOOLCHAIN|MUSL|LIBC|SOFT_FLOAT|HAS_FPU|'
+              r'NOMMU|CCACHE|DEVEL|AUTOREMOVE|AUTOREBUILD|OPTIMIZATION|LIBGCC_|NATIVE_TOOLCHAIN|'
+              r'PACKAGE_(?:libcronet|sing-box))[^=]*=.*$')
           cfg = []
           if os.path.isfile('.config'):
               with open('.config', encoding='utf-8', errors='replace') as f:
