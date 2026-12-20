@@ -58,6 +58,7 @@
 | **PE 协处理器看板（NPU）** (`luci-app-rtl9617c-pe`) | 双核 800MHz Taroko PE0/PE1 实时监控、三态角色切换、在线核/密码引擎自检（依赖 `kmod-rtl9617c-pe` + `rtl9617c-pe-offload`） | 上游 rtl9617c feed |
 | **终端流量统计** (`luci-app-rtl9617c-client-stats`) | LuCI 状态总览 DHCP 租约追加 IPv6/上传速率/下载速率/总流量列（读取硬件 `hostpol` 计数器，硬件卸载下仍准确） | 上游 rtl9617c_toys feed |
 | **nlbwmon 带宽监控页** (`luci-app-nlbwmon`) | nlbwmon 后端 + LuCI 前端；首次启动由 uci-defaults 自动启用服务 | 官方 packages + luci feed |
+| **定时重启** (`luci-app-autoreboot`) | LuCI「系统 → 定时重启」计划任务（基于 BusyBox crond） | 官方 luci feed |
 
 > **mosDNS 接入方式**：按 sbwml README 官方推荐，`luci-app-mosdns`（含 mosdns 核心 + geo2txt 三件套）与 `v2ray-geodata` 直接克隆进 `package/` 树并锁定 commit（其仓库为根级/混合布局，feed 扫描器无法索引）；官方 packages feed 的同名 `mosdns`、`v2ray-geodata` 在 CI 中删除防冲突。Go 工具链使用 sbwml 维护的 `packages_lang_golang` 27.x。
 
