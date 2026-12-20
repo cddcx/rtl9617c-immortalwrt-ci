@@ -457,8 +457,10 @@ class WorkflowAudit:
             ('Update and install feeds', 'Compute package cache key'),
             ('Generate per-device config', 'Compute package cache key'),
             ('Compute package cache key', 'Restore cached libcronet + sing-box builds'),
-            ('Package cache diagnostics (after restore)', 'Refresh restored package stamps'),
+            ('Package cache diagnostics (after restore)', 'Download sources'),
+            ('Download sources', 'Refresh restored package stamps'),
             ('Restore cached libcronet + sing-box builds', 'Refresh restored package stamps'),
+            ('Download sources', 'Refresh restored build stamps'),
             ('Refresh restored package stamps', 'Compile firmware'),
             ('Refresh restored package stamps', 'Refresh restored build stamps'),
             ('Refresh restored build stamps', 'Compile firmware'),
@@ -526,6 +528,15 @@ class WorkflowAudit:
         for pkg in ('libcronet', 'sing-box', 'sing-box-tiny'):
             a.check(f'check_selected \'{pkg}\'' in ref_run and f'check_selected \'{pkg}\'' in ver_run,
                     f'refresh and verify both require selected package {pkg!r} to be present and complete')
+
+        build_ref_run = self.step('Refresh restored build stamps')['run']
+        a.check('Download sources' in [x.get('name') for x in self.steps],
+                'Download sources step exists for stamp-order contract')
+        a.check('.tools_compile*|.toolchain_compile' in build_ref_run
+                and 'touch_meta_stamps' in build_ref_run,
+                'build stamp refresh excludes meta stamps from the unordered batch and touches them explicitly')
+        a.check(build_ref_run.index('touch_stamp_dirs') < build_ref_run.index('touch_meta_stamps'),
+                'meta compile stamps are refreshed after package installed stamps')
 
         drop_step = self.step('Drop stale package cache entry before save')
         drop_run = drop_step['run']
@@ -1379,8 +1390,12 @@ def sim_refresh_build(a: Auditor, script: str, parent: str) -> None:
             write_file(os.path.join(d, f), '')
         write_file(os.path.join(d, 'payload.c'), 'x\n')
     write_file(os.path.join(root, 'staging_dir/host/stamp/.pkg-a_installed'), '')
+    write_file(os.path.join(root, 'staging_dir/host/stamp/.tools_compile_abc'), '')
     write_file(os.path.join(root, 'staging_dir/hostpkg/stamp/.pkg-c_installed'), '')
     write_file(os.path.join(root, 'staging_dir/toolchain-a/stamp/.gcc_installed'), '')
+    write_file(os.path.join(root, 'staging_dir/toolchain-a/stamp/.gcc_final_installed'), '')
+    write_file(os.path.join(root, 'staging_dir/toolchain-a/stamp/.toolchain_compile'), '')
+    write_file(os.path.join(root, 'staging_dir/toolchain-a/stamp/.toolchain_check'), '')
     for dirpath, dirnames, files in os.walk(root, topdown=False):
         for fn in files:
             os.utime(os.path.join(dirpath, fn), (OLD_TS, OLD_TS))
@@ -1400,13 +1415,23 @@ def sim_refresh_build(a: Auditor, script: str, parent: str) -> None:
         a.check(abs(payload - OLD_TS) < 1, f'{os.path.basename(d)}: payload mtime untouched')
         max_prep = max(max_prep, prep)
         max_configured = max(max_configured, conf)
-    installed_ts = [
-        os.stat(os.path.join(root, 'staging_dir/host/stamp/.pkg-a_installed')).st_mtime_ns,
-        os.stat(os.path.join(root, 'staging_dir/hostpkg/stamp/.pkg-c_installed')).st_mtime_ns,
-        os.stat(os.path.join(root, 'staging_dir/toolchain-a/stamp/.gcc_installed')).st_mtime_ns,
+    installed_paths = [
+        'staging_dir/host/stamp/.pkg-a_installed',
+        'staging_dir/hostpkg/stamp/.pkg-c_installed',
+        'staging_dir/toolchain-a/stamp/.gcc_installed',
+        'staging_dir/toolchain-a/stamp/.gcc_final_installed',
     ]
+    installed_ts = [os.stat(os.path.join(root, x)).st_mtime_ns for x in installed_paths]
     a.check(all(t > max_configured for t in installed_ts) and min(installed_ts) > max_prep,
             'installed stamps are refreshed after configured/built stamps', str(installed_ts))
+    tools_meta = os.stat(os.path.join(root, 'staging_dir/host/stamp/.tools_compile_abc')).st_mtime_ns
+    tc_meta = os.stat(os.path.join(root, 'staging_dir/toolchain-a/stamp/.toolchain_compile')).st_mtime_ns
+    tc_check = os.stat(os.path.join(root, 'staging_dir/toolchain-a/stamp/.toolchain_check')).st_mtime_ns
+    a.check(tools_meta > max(installed_ts) and tc_meta > max(installed_ts) and tc_meta > tools_meta,
+            'meta stamps refresh after installed stamps; toolchain_compile is newer than tools_compile',
+            f'tools={tools_meta} tc={tc_meta} installed_max={max(installed_ts)}')
+    a.check(tc_check > max(installed_ts),
+            'toolchain_check meta stamp is also refreshed after installed stamps', str(tc_check))
 
 
 PRUNE_RUNNER = r'''
