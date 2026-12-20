@@ -646,20 +646,26 @@ def sim_package_key(a: Auditor, code: str, parent: str) -> None:
         make_pkg_fixture(root)
 
     # Symlink target mutation (skip only where symlinks are unavailable)
+    link = os.path.join(root, 'feeds/packages/net/sing-box/link.sh')
     try:
-        link = os.path.join(root, 'feeds/packages/net/sing-box/link.sh')
         os.symlink('Makefile', link)
-        k1 = run_pkg_key(script, root)['pkg_fp']
-        write_file(os.path.join(root, 'feeds/packages/net/sing-box/other.sh'), 'echo x\n')
-        os.remove(link)
-        os.symlink('other.sh', link)
-        k2 = run_pkg_key(script, root)['pkg_fp']
-        os.remove(link)
-        k3 = run_pkg_key(script, root)['pkg_fp']
-        a.check(k1 != k0 and k2 != k1 and k3 == k0,
-                'symlink presence/target is hashed and removal restores key')
     except OSError as e:
         a.skip('symlink hashing test', str(e))
+    else:
+        try:
+            k1 = run_pkg_key(script, root)['pkg_fp']
+            os.unlink(link)
+            # 目标可不存在：add_tree 记录的是 readlink 目标字符串；不创建实体文件，
+            # 避免测试夹具留下 other.sh 污染后续所有基准 key 断言。
+            os.symlink('other.sh', link)
+            k2 = run_pkg_key(script, root)['pkg_fp']
+            os.unlink(link)
+            k3 = run_pkg_key(script, root)['pkg_fp']
+            a.check(k1 != k0 and k2 != k1 and k3 == k0,
+                    'symlink presence/target is hashed and removal restores key')
+        finally:
+            if os.path.lexists(link):
+                os.unlink(link)
 
     # .git file is ignored
     write_file(os.path.join(root, 'feeds/packages/net/sing-box/.git'), 'gitdir: /nowhere\n')
