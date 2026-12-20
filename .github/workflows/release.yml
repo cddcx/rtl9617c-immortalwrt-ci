@@ -484,11 +484,14 @@ jobs:
               h.update(f'T {tree}\n'.encode())
               if os.path.isdir(tree):
                   add_tree(h, tree)
+          # .config 中影响这两包（含 cgo/Go 编译与 strip/PIE/加固标志）的开关：
+          # PKG_* = 加固/ASLR PIE/RELRO/FORTIFY 等；GOLANG_* = spectre/缓存等；DEBUG/STRIP 影响优化与 strip。
           cfg_re = re.compile(
               r'^CONFIG_(SING_BOX[^=]*|CCACHE|DEVEL|USE_APK|AUTOREMOVE|'
               r'TARGET_[^=]*|ARCH|CPU_TYPE|ARCH_PACKAGES|TARGET_ARCH_PACKAGES|'
               r'OPTIMIZATION|TARGET_OPTIMIZATION|GCC_[^=]*|TOOLCHAIN[^=]*|'
               r'MUSL[^=]*|LIBC[^=]*|BINUTILS[^=]*|SOFT_FLOAT|HAS_FPU|NOMMU|'
+              r'PKG_[^=]*|GOLANG_[^=]*|DEBUG|USE_SSTRIP|SSTRIP[^=]*|USE_STRIP|NO_STRIP|'
               r'EXTERNAL_TOOLCHAIN[^=]*|PACKAGE_(?:libcronet|sing-box)[^=]*)=.*$')
           cfg = []
           if os.path.isfile('.config'):
@@ -546,6 +549,11 @@ jobs:
       # 2000~2002 与新鲜戳），再按 prepared → configured → built → .pkgdir/installed
       # 严格递增刷新（每层 sleep 1），使 rdep/timestamp.pl 判定无需重编。
       # .pkgdir 内容保持原 mtime（rdep 本身排除 .pkgdir）。
+      # 注意：这些包的 $(STAMP_PREPARED) 还带有 find_library_dependencies 生成的
+      # staging_dir/target-*/pkginfo/<dep>.version 前置依赖（仅对有 ABI_VERSION 的传递依赖）
+      # 与 STAMP_*_DEPENDS。当前依赖闭包（ca-bundle/kmod-*/libcronet）均无 ABI_VERSION，故为空；
+      # 若上游日后给 sing-box/libcronet 增加带 ABI_VERSION 的库依赖，其 .version 本轮新写入会比
+      # 刷新的 .prepared 新 → make 重跑 prepare 并 rm -rf 包目录导致缓存失效（结果仍正确，仅耗时回退）。
       - name: Refresh restored package stamps
         if: steps.pkgcache.outputs.cache-hit == 'true'
         run: |
@@ -559,7 +567,10 @@ jobs:
               if [ -f "$cand/.built" ]; then B="$cand"; break; fi
             done
             if [ -z "$B" ]; then
-              echo "  warn: no .built stamp under $d (will rebuild)"
+              # 缓存命中但目录不完整（缺 .built）：删掉半还原目录，让 make 干净地重编该包，
+              # 避免残留 2000 时间戳文件造成状态不一致。
+              echo "::warning::no .built stamp under $d; removing restored dir so the package rebuilds cleanly"
+              rm -rf "$d"
               continue
             fi
             find "$B" -mindepth 1 -path "$B/.pkgdir" -prune -o \
@@ -691,6 +702,7 @@ jobs:
       # ===== 仅 main 分支、编译成功后保存缓存（save 与 restore 分离，tag/手动构建不写副本）=====
       - name: Save framework probe
         if: success() && github.ref == 'refs/heads/main' && steps.probe.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: .ci-meta
@@ -698,6 +710,7 @@ jobs:
 
       - name: Save toolchain
         if: success() && github.ref == 'refs/heads/main' && steps.tc_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: |
@@ -707,6 +720,7 @@ jobs:
 
       - name: Save host tools
         if: success() && github.ref == 'refs/heads/main' && steps.host_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: |
@@ -718,6 +732,7 @@ jobs:
 
       - name: Save ccache
         if: success() && github.ref == 'refs/heads/main'
+        continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: .ccache
@@ -725,6 +740,7 @@ jobs:
 
       - name: Save Go build cache
         if: success() && github.ref == 'refs/heads/main'
+        continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: tmp/go-build
@@ -732,6 +748,7 @@ jobs:
 
       - name: Save Go modules
         if: success() && github.ref == 'refs/heads/main'
+        continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: dl/go-mod-cache
@@ -739,8 +756,11 @@ jobs:
 
       # 包级缓存：仅 main 构建成功且本轮未命中（冷编产出）时保存；
       # 命中轮跳过保存，避免重复写同名 key 报错。
+      # continue-on-error：缓存保存失败（如并发同 key 冲突、服务端错误）不应让已成功的
+      # 固件构建判为失败，否则会跳过产物收集与 Release 发布。
       - name: Save libcronet + sing-box package builds
         if: success() && github.ref == 'refs/heads/main' && steps.pkgcache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: |
