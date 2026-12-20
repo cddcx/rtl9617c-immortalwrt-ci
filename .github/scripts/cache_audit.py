@@ -404,6 +404,8 @@ class WorkflowAudit:
         a.check('cfg_changed=true' in fwchk_run and 'cfg_changed=false' in fwchk_run
                 and '.ci-meta/static_cfg' in fwchk_run,
                 'framework check compares static config fingerprint and reports cfg_changed')
+        a.check('steps.probe.outputs.cache-hit' in fwchk_run,
+                'framework check trusts exact probe hit (no clear/save-skip loop on missing metadata)')
         meta_run = self.step('Write cache fingerprint metadata')['run']
         a.check('.ci-meta/static_cfg' in meta_run and 'static_cfg_fp' in meta_run,
                 'metadata step records static config fingerprint')
@@ -413,12 +415,14 @@ class WorkflowAudit:
         a.check('static_cfg_fp' in fp_py and 'static_suffix' in fp_py
                 and 'static_cfg_fp == STATIC_CFG_BASELINE' in fp_py,
                 'fingerprint step maps baseline-matching static cfg to empty suffix')
+        a.check('static_cfg_lines=' in fp_py and "startswith('<missing')" in fp_py,
+                'fingerprint step exposes parsed template line count for drift detection')
         inv_run = self.step('Invalidate stale cache layers')['run']
         a.check('cfg_changed' in inv_run and 'build_dir/toolchain-*' in inv_run
                 and 'build_dir/host' in inv_run,
                 'invalidate step clears host + toolchain when static config changed')
         a.check('pkg_cache_eligible' in str(pkg_r.get('if', '')),
-                'package restore disabled when fingerprint says ineligible (AUTOREMOVE)',
+                'package restore disabled when fingerprint says ineligible (AUTOREMOVE / missing sources)',
                 str(pkg_r.get('if')))
         s_if = str(pkg_s.get('if', ''))
         for token in ('pkg_cache_eligible', 'pkgverify', 'cache-hit', 'incomplete'):
@@ -496,6 +500,8 @@ class WorkflowAudit:
                 'package fingerprint disables cache when CONFIG_AUTOREMOVE is enabled')
         a.check('st_mode & 0o777' in pkgfp_py,
                 'package fingerprint hashes POSIX permission bits of source files')
+        a.check('missing_sources' in pkgfp_py and 'missing-source:' in pkgfp_py,
+                'package cache is disabled when a canonical feed source tree is missing')
 
         # Refresh/verify steps contract
         ref_step = self.step('Refresh restored package stamps')
@@ -536,6 +542,7 @@ class WorkflowAudit:
         # Readable scripts for behaviour simulations
         self.scripts = {
             'fingerprints': extract_python_blocks(self.step('Compute cache fingerprints')['run'])[0],
+            'fwcheck': self.step('Check framework fingerprint')['run'],
             'normalize': extract_python_blocks(self.step('Normalize source timestamps')['run'])[0],
             'pkgkey': pkgfp_py,
             'drop_pkg': drop_run,
@@ -788,10 +795,27 @@ def sim_package_key(a: Auditor, code: str, parent: str) -> None:
     write_file(os.path.join(empty, '.config'), PKG_CFG_BASE)
     try:
         res = run_pkg_key(script, empty)
-        a.check(bool(res.get('pkg_fp')) and res.get('pkg_cache_eligible') == 'true',
-                'missing feed trees still produce a fingerprint without crashing')
+        a.check(bool(res.get('pkg_fp')) and res.get('pkg_cache_eligible') == 'false',
+                'missing feed trees still produce a fingerprint and disable package cache',
+                str(res))
     except Exception as e:
-        a.check(False, 'missing feed trees still produce a fingerprint without crashing', str(e))
+        a.check(False, 'missing feed trees still produce a fingerprint and disable package cache', str(e))
+
+    # Missing canonical feed source tree is unsafe to cache unless a local override covers it
+    sb_tree = os.path.join(root, 'feeds/packages/net/sing-box')
+    backup = os.path.join(parent, 'pkg_singbox_backup')
+    shutil.move(sb_tree, backup)
+    res = run_pkg_key(script, root)
+    a.check(res.get('pkg_cache_eligible') == 'false',
+            'missing canonical feed source tree disables package cache', str(res))
+    write_file(os.path.join(root, 'package/net/sing-box/Makefile'),
+               'PKG_NAME:=sing-box\n$(eval $(call BuildPackage,sing-box))\n')
+    res_ov = run_pkg_key(script, root)
+    a.check(res_ov.get('pkg_cache_eligible') == 'true' and res_ov.get('pkg_fp') != k0,
+            'local override covering missing feed tree re-enables cache with new key', str(res_ov))
+    shutil.rmtree(os.path.join(root, 'package'))
+    shutil.move(backup, sb_tree)
+    a.check(run_pkg_key(script, root)['pkg_fp'] == k0, 'restoring feed tree restores base key')
 
 
 FP_WORKFLOW = '''env:
@@ -945,6 +969,78 @@ def sim_fingerprints(a: Auditor, code: str, parent: str) -> None:
     a.check(r['static_cfg_fp'] != fp and r['static_suffix'] != st['static_suffix'],
             'BOARD change changes static cfg fingerprint')
     write_file(wf_path, orig_wf)
+
+
+def sim_fwcheck(a: Auditor, script: str, parent: str) -> None:
+    a.section('Simulation: framework / static config fingerprint check')
+    cases = [
+        # name, old_fw, old_cfg, cur_fw, cur_cfg, suffix, hit, exp fw_changed, exp cfg_changed
+        ('unchanged', 'fwA', 'cfgA', 'fwA', 'cfgA', '', 'false', 'false', 'false'),
+        ('fw-only', 'fwOld', 'cfgA', 'fwA', 'cfgA', '', 'false', 'true', 'false'),
+        ('cfg-only', 'fwA', 'cfgOld', 'fwA', 'cfgA', '-cA', 'false', 'false', 'true'),
+        ('both', 'fwOld', 'cfgOld', 'fwA', 'cfgA', '-cA', 'false', 'true', 'true'),
+        ('legacy-baseline', 'fwA', None, 'fwA', 'cfgBase', '', 'false', 'false', 'false'),
+        ('legacy-suffixed', 'fwA', None, 'fwA', 'cfgX', '-cX', 'false', 'false', 'true'),
+        ('reverted-config', 'fwA', 'cfgX', 'fwA', 'cfgX', '-cX', 'false', 'false', 'false'),
+        ('baseline-mismatch', 'fwA', 'cfgOld', 'fwA', 'cfgBase', '', 'false', 'false', 'true'),
+        ('exact-hit-missing-files', None, None, 'fwA', 'cfgA', '-cA', 'true', 'false', 'false'),
+        ('exact-hit-conflicting-files', 'fwOther', 'cfgOther', 'fwA', 'cfgA', '-cA', 'true', 'false', 'false'),
+    ]
+    for name, old_fw, old_cfg, cur_fw, cur_cfg, suffix, hit, exp_fw, exp_cfg in cases:
+        root = os.path.join(parent, 'fwchk_' + name)
+        meta = os.path.join(root, '.ci-meta')
+        os.makedirs(meta, exist_ok=True)
+        if old_fw is not None:
+            write_file(os.path.join(meta, 'fw_fp'), old_fw + '\n')
+        if old_cfg is not None:
+            write_file(os.path.join(meta, 'static_cfg'), old_cfg + '\n')
+        out = os.path.join(root, 'gh_out.txt')
+        rendered = render(script, {
+            'steps.fp.outputs.fw_fp': cur_fw,
+            'steps.fp.outputs.static_cfg_fp': cur_cfg,
+            'steps.fp.outputs.static_suffix': suffix,
+            'steps.probe.outputs.cache-hit': hit,
+        })
+        r = run_bash(rendered, root, env_extra={'GITHUB_OUTPUT': out})
+        if r.returncode != 0:
+            a.check(False, f'fwcheck {name}: script exits 0', (r.stdout + r.stderr)[:200])
+            continue
+        data = parse_github_output(out)
+        a.check(data.get('fw_changed') == exp_fw and data.get('cfg_changed') == exp_cfg,
+                f'fwcheck {name}: fw_changed={exp_fw} cfg_changed={exp_cfg}',
+                f'got={data}')
+
+
+def sim_real_fingerprint(a: Auditor, code: str, workflow_path: str, parent: str) -> None:
+    a.section('Simulation: real repository fingerprint step')
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(workflow_path))))
+    required = ['.github/workflows/release.yml', 'rules.mk', 'target/linux/Makefile']
+    if not all(os.path.exists(os.path.join(root, p)) for p in required):
+        a.skip('real repository fingerprint step', 'not run from a full OpenWrt checkout')
+        return
+    out = os.path.join(parent, 'real_fp_out.txt')
+    r = run_python(code, root, {'GITHUB_OUTPUT': out})
+    if r.returncode != 0:
+        a.check(False, 'real repository fingerprint step runs', (r.stdout + r.stderr)[:300])
+        return
+    data = parse_github_output(out)
+    for k in ('fw_fp', 'host_fp', 'tc_fp', 'static_cfg_fp', 'static_suffix', 'static_cfg_lines'):
+        a.check(k in data, f'real fingerprint output has {k}')
+    fp = data.get('static_cfg_fp', '')
+    a.check(bool(re.fullmatch(r'[0-9a-f]{12}', fp)), 'real static_cfg_fp is 12-hex', fp)
+    try:
+        lines = int(data.get('static_cfg_lines', '0'))
+    except ValueError:
+        lines = 0
+    a.check(lines >= 1, 'real workflow .config template parses into static config lines', f'lines={lines}')
+    m = re.search(r"STATIC_CFG_BASELINE\s*=\s*'([0-9a-f]{12})'", code)
+    if m:
+        exp = '' if fp == m.group(1) else f'-c{fp}'
+        a.check(data.get('static_suffix') == exp,
+                'real static_suffix matches baseline comparison rule',
+                f"fp={fp} baseline={m.group(1)} suffix={data.get('static_suffix')!r}")
+    else:
+        a.check(False, 'real fingerprint code has STATIC_CFG_BASELINE')
 
 
 def sim_normalize(a: Auditor, code: str, parent: str) -> None:
@@ -1592,6 +1688,8 @@ def main() -> int:
     try:
         sim_package_key(audit, wa.scripts['pkgkey'], parent)
         sim_fingerprints(audit, wa.scripts['fingerprints'], parent)
+        sim_fwcheck(audit, wa.scripts['fwcheck'], parent)
+        sim_real_fingerprint(audit, wa.scripts['fingerprints'], args.workflow, parent)
         sim_normalize(audit, wa.scripts['normalize'], parent)
         sim_invalidate(audit, wa.scripts['invalidate'], parent)
         sim_refresh_pkg(audit, wa.scripts['refresh_pkg'], parent)
