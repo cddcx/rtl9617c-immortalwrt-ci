@@ -103,9 +103,11 @@ jobs:
       # 8) 包级缓存（v4 增补）：libcronet + sing-box 两包串行占编译步骤约 72%
       #    （libcronet ~53m → sing-box ~83m），单独缓存其完整 build_dir 包目录（含
       #    .prepared/.configured/.built/.pkgdir 及包内构建产物，共约 1.6GB 未压缩）。
-      #    key 为内容指纹（fw/host/tc 指纹 + 两包与 golang/gn 源码树 + 相关 .config 项），
-      #    仅精确命中时还原；还原后刷新包戳顺序使 make 跳过两包编译，再由原流程执行
-      #    快速的 InstallDev/apk 打包/rootfs/镜像步骤。仅 main 成功且未命中时保存。
+      #    key 为内容指纹（fw/host/tc 指纹 + 两包与 golang/gn 源码树 + 任何 package/ 同名
+      #    本地覆盖树 + 相关 .config 项），仅精确命中时还原；CONFIG_AUTOREMOVE=y 时
+      #    自动禁用（其会清空 build_dir 产物，缓存不完整）；还原后刷新包戳顺序使 make
+      #    跳过两包编译，再由原流程执行快速的 InstallDev/apk 打包/rootfs/镜像步骤。
+      #    仅 main 成功且未命中时保存。
       - name: Compute cache fingerprints
         id: fp
         run: |
@@ -502,6 +504,25 @@ jobs:
               h.update(f'T {tree}\n'.encode())
               if os.path.isdir(tree):
                   add_tree(h, tree)
+          # 本地覆盖包：OpenWrt 会优先使用 package/ 下的同名包而不是 feed。
+          # 若存在 sing-box/libcronet/golang/gn 的本地覆盖目录，也纳入指纹，
+          # 否则覆盖源码更新会被静默忽略、继续复用 feed 源码编译出的旧产物。
+          override_names = {'sing-box', 'libcronet', 'golang', 'gn'}
+          local_overrides = []
+          if os.path.isdir('package'):
+              for dirpath, dirnames, _ in os.walk('package'):
+                  if dirpath.replace(os.sep, '/') == 'package':
+                      dirnames[:] = sorted(d for d in dirnames if d != 'feeds')
+                  else:
+                      dirnames[:] = sorted(d for d in dirnames if d != '.git')
+                  for d in dirnames:
+                      if d in override_names:
+                          p = os.path.join(dirpath, d)
+                          if os.path.isdir(p) and not os.path.islink(p):
+                              local_overrides.append(p.replace(os.sep, '/'))
+          for tree in sorted(local_overrides):
+              h.update(f'T {tree}\n'.encode())
+              add_tree(h, tree)
           # .config 中影响这两包（含 cgo/Go 编译、strip/PIE/加固、LTO/gc-sections、
           # 优化/额外编译选项、工具链与 libc/架构等）的开关：按前缀族统一覆盖，避免逐个枚举漏项。
           # 注意：不含 CONFIG_PACKAGE_<其它包>，因此无关包的增删不会让本缓存失效。
@@ -512,14 +533,25 @@ jobs:
               r'NOMMU|CCACHE|DEVEL|AUTOREMOVE|AUTOREBUILD|OPTIMIZATION|LIBGCC_|NATIVE_TOOLCHAIN|'
               r'PACKAGE_(?:libcronet|sing-box))[^=]*=.*$')
           cfg = []
+          not_eligible = []
           if os.path.isfile('.config'):
               with open('.config', encoding='utf-8', errors='replace') as f:
-                  cfg = [ln.strip() for ln in f if cfg_re.match(ln.strip())]
+                  lines = [ln.strip() for ln in f if ln.strip()]
+              cfg = [ln for ln in lines if cfg_re.match(ln)]
+              # AUTOREMOVE 在编译末尾删掉包 build_dir 里除 .pkgdir 和零字节戳外的一切文件；
+              # 若启用，缓存会缺少二进制/源码等产物，命中后 PACK/install 会失败。
+              # 这种情况禁用包级缓存（回退常规冷编）。
+              if 'CONFIG_AUTOREMOVE=y' in lines:
+                  not_eligible.append('CONFIG_AUTOREMOVE=y')
           h.update(('\n'.join(sorted(cfg)) + '\n').encode())
           pkg_fp = h.hexdigest()[:24]
+          eligible = 'false' if not_eligible else 'true'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write(f'pkg_fp={pkg_fp}\n')
-          print(f"package cache fingerprint: {pkg_fp} (cfg_lines={len(cfg)})")
+              f.write(f'pkg_cache_eligible={eligible}\n')
+          print(f"package cache fingerprint: {pkg_fp} (cfg_lines={len(cfg)}, overrides={len(local_overrides)}, eligible={eligible})")
+          if not_eligible:
+              print(f"::warning::package cache disabled due to: {', '.join(not_eligible)}")
           PY
 
       # ===== P0 诊断：编译前探测 Go 实际使用的缓存目录 =====
@@ -544,6 +576,7 @@ jobs:
       # 还原的整包 build_dir 目录经下一步重排时间戳后，make 判定两包均已构建完成。
       - name: Restore cached libcronet + sing-box builds
         id: pkgcache
+        if: steps.pkgfp.outputs.pkg_cache_eligible != 'false'
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -593,7 +626,7 @@ jobs:
             fi
             find "$B" -mindepth 1 -path "$B/.pkgdir" -prune -o \
               \( -name '.prepared*' -o -name '.configured*' -o -name '.built' -o -name '*.installed' \) -prune -o \
-              -exec touch -d '2000-01-01 00:00:00' {} + 2>/dev/null || true
+              -exec touch -h -d '2000-01-01 00:00:00' {} + 2>/dev/null || true
             c=0; for f in "$B"/.prepared*; do touch "$f"; c=$((c+1)); done; echo "  $B: prepared=$c"
             sleep 1
             c=0; for f in "$B"/.configured*; do touch "$f"; c=$((c+1)); done; echo "  $B: configured=$c"
@@ -604,7 +637,9 @@ jobs:
             n=$((n+1))
           done
           echo "refreshed package dirs: $n"
-          if [ "$n" -eq 0 ]; then echo "::error::package cache hit but no restored package dirs found"; exit 1; fi
+          if [ "$n" -eq 0 ]; then
+            echo "::warning::package cache hit but no complete restored package dirs found; both packages will be rebuilt from scratch"
+          fi
 
       # 还原缓存里的构建戳保持 main 构建时的相对顺序；再按依赖顺序把它们逐层刷新为当前时间
       # （prepared → configured → built → installed，每层 sleep 1 保证严格递增），确保 stamp
@@ -777,7 +812,7 @@ jobs:
       # continue-on-error：缓存保存失败（如并发同 key 冲突、服务端错误）不应让已成功的
       # 固件构建判为失败，否则会跳过产物收集与 Release 发布。
       - name: Save libcronet + sing-box package builds
-        if: success() && github.ref == 'refs/heads/main' && steps.pkgcache.outputs.cache-hit != 'true'
+        if: success() && github.ref == 'refs/heads/main' && steps.pkgfp.outputs.pkg_cache_eligible != 'false' && steps.pkgcache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
