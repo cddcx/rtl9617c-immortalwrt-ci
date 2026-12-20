@@ -818,7 +818,8 @@ jobs:
           echo "--- staging_dir/target entries (top 15) ---"
           du -sh staging_dir/target-*/* 2>/dev/null | sort -h | tail -15 || true
 
-      # 保存前校验：仅当待缓存包目录完整（含 .built 与 .pkgdir/*.installed）才保存，
+      # 保存前校验：仅当待缓存包目录完整（.prepared*/.configured*/.built 与
+      # .pkgdir/*.installed 齐全，且 .config 所选包都有完整目录）才保存，
       # 避免残缺目录被写入不可变 key 后再也无法覆盖。
       - name: Verify package build dirs before cache save
         id: pkgverify

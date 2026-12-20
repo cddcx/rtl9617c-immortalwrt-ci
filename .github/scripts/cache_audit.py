@@ -470,6 +470,8 @@ class WorkflowAudit:
                 'package fingerprint includes package/ override trees')
         a.check('AUTOREMOVE' in pkgfp_py and 'pkg_cache_eligible' in pkgfp_py,
                 'package fingerprint disables cache when CONFIG_AUTOREMOVE is enabled')
+        a.check('st_mode & 0o777' in pkgfp_py,
+                'package fingerprint hashes POSIX permission bits of source files')
 
         # Refresh/verify steps contract
         ref_step = self.step('Refresh restored package stamps')
