@@ -12,10 +12,14 @@ name: Sync Upstream
 # 冲突自动处理（main 合上游）：
 #   - .github/workflows/*  → 保留本仓库版本（含自定义包配置）
 #   - feeds.conf.default   → 采用上游版本后重新追加自定义 feed（maofan/usque）
+#   - 合并（含无冲突合并）后 .github 整棵树统一还原为本仓库版本：丢弃上游自带 CI 文件
+#     （如 openwrt-builder.yml），否则 GITHUB_TOKEN 缺 workflows 权限会导致 push main 被拒
 # 冲突自动处理（dev 合 main）：
 #   - .github/workflows/*  → 保留 dev 版本（极简包集 / 全 8 设备 / 只读 main 缓存）
 #   - feeds.conf.default   → 取上游基线（去掉 main 追加的 maofan/usque 行与注释）
 # 其余文件冲突 → 放弃合并并报错，等待手动处理。
+# 构建触发前置条件：仅当 main 已实际推送成功（push_main 步骤成功）才 dispatch，
+# 推送失败时直接失败退出，不再拿旧 main 空跑一次完整构建。
 on:
   schedule:
     - cron: '0 20 * * *'  # UTC 20:00 = 北京时间每天早上 04:00
@@ -66,45 +70,61 @@ jobs:
         id: merge
         if: steps.check.outputs.changed == 'true'
         run: |
+          # 合并前本仓库 HEAD：合并后据此把 .github 还原为本仓库版本
+          BASE=$(git rev-parse HEAD)
           if git merge --no-edit upstream/master; then
-            echo "merged=clean" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          CONFLICTS=$(git diff --name-only --diff-filter=U)
-          echo "conflicted files:"
-          echo "$CONFLICTS"
-          AUTO_RESOLVE=1
-          for f in $CONFLICTS; do
-            case "$f" in
-              # 本仓库专属文件：保留自己的版本
-              .github/workflows/*)
-                git checkout --ours -- "$f" 2>/dev/null || true ;;
-              # feeds 配置：以上游为基础，随后重新追加自定义 feed
-              feeds.conf.default)
-                git checkout --theirs -- "$f" 2>/dev/null || true ;;
-              # 其他文件冲突无法自动裁决
-              *)
-                AUTO_RESOLVE=0 ;;
-            esac
-          done
-          if [ "$AUTO_RESOLVE" != "1" ]; then
-            git merge --abort
-            echo "merged=conflict" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # 幂等地把自定义 feed 追加回去（上游版本为准 + 本仓库追加行，与手动维护的 feeds.conf.default 对齐）
-          if ! grep -q 'src-git maofan' feeds.conf.default; then
-            cat >> feeds.conf.default <<'CUSTOMFEEDS'
+            MERGED=clean
+          else
+            CONFLICTS=$(git diff --name-only --diff-filter=U)
+            echo "conflicted files:"
+            echo "$CONFLICTS"
+            AUTO_RESOLVE=1
+            for f in $CONFLICTS; do
+              case "$f" in
+                # 本仓库专属文件：保留自己的版本
+                .github/workflows/*)
+                  git checkout --ours -- "$f" 2>/dev/null || true ;;
+                # feeds 配置：以上游为基础，随后重新追加自定义 feed
+                feeds.conf.default)
+                  git checkout --theirs -- "$f" 2>/dev/null || true ;;
+                # 其他文件冲突无法自动裁决
+                *)
+                  AUTO_RESOLVE=0 ;;
+              esac
+            done
+            if [ "$AUTO_RESOLVE" != "1" ]; then
+              git merge --abort
+              echo "merged=conflict" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # 幂等地把自定义 feed 追加回去（上游版本为准 + 本仓库追加行，与手动维护的 feeds.conf.default 对齐）
+            if ! grep -q 'src-git maofan' feeds.conf.default; then
+              cat >> feeds.conf.default <<'CUSTOMFEEDS'
           # 追加 feed：猫点饭主题 / usque（mosDNS 与 v2ray geodata 走 package/ 树克隆，见 release.yml）
           src-git maofan https://github.com/huladabang/luci-theme-maofan.git^fbabd51c0ca6ea7e7c735fe9aee7444c1ab93b11
           src-git usque https://github.com/kenzok8/openwrt-usque.git^d73b9717552a8d7d83286557c667fd6e77145d64
           CUSTOMFEEDS
+            fi
+            git add -A
+            git commit --no-edit
+            MERGED=auto
           fi
-          git add -A
-          git commit --no-edit
-          echo "merged=auto" >> "$GITHUB_OUTPUT"
+          # 丢弃上游带来的全部 .github 改动（如上游新增的 .github/workflows/openwrt-builder.yml、
+          # .github/actions/build-env/action.yml 等 CI 文件），还原为合并前本仓库的 .github：
+          # GITHUB_TOKEN 是 GitHub App 安装令牌，无 workflows 权限，push 任何 .github/workflows/*
+          # 改动都会被拒（refusing to allow a GitHub App to create or update workflow ... without
+          # `workflows` permission），导致 main 停留在旧提交；本仓库构建链路只以自身 .github 为准。
+          git rm -rq --ignore-unmatch .github 2>/dev/null || true
+          rm -rf .github
+          git checkout "$BASE" -- .github
+          git add -A .github
+          if ! git diff --cached --quiet; then
+            git commit --amend --no-edit
+          fi
+          echo "merged=$MERGED" >> "$GITHUB_OUTPUT"
 
       - name: Push synced main
+        id: push_main
         if: steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto'
         run: |
           git push origin main
@@ -181,8 +201,10 @@ jobs:
       # 因此这里必须显式用 workflow_dispatch API 触发构建——该事件是防递归的例外，可以生效
       # （push dev 同样不会触发 dev 构建；dev 只同步代码，需要时在 Actions 页手动 dispatch）
       - name: Trigger firmware build
-        # dev 同步步骤即使异常也不影响已更新 main 的正式构建触发
-        if: ${{ !cancelled() && (steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto') }}
+        # 必须 main 已推送成功（push_main 成功）才 dispatch：此前 push 失败时本步骤仍会执行，
+        # 拿未合入上游的旧 main 空跑一整轮构建（白耗数小时 runner 与缓存快照轮换）
+        # dev 同步步骤即使异常也不影响已确认更新 main 的正式构建触发
+        if: ${{ !cancelled() && steps.push_main.outcome == 'success' && (steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto') }}
         run: |
           sleep 10
           # 注意：不能用 curl -f —— 遇 4xx 时 -w '%{http_code}' 会输出 000，掩盖真实状态码；
