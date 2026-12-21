@@ -50,7 +50,7 @@
 | **PassWall** (`luci-app-passwall`) | 代理工具箱（sing-box、xray、hysteria 等核心全在官方 feed） | 官方 luci + packages feed |
 | **Usque** (`luci-app-usque`) | 通过 MASQUE 协议连接 Cloudflare WARP，换出口 IP | [kenzok8/openwrt-usque](https://github.com/kenzok8/openwrt-usque) feed |
 | **WireGuard** (`kmod-wireguard` + `wireguard-tools` + `luci-proto-wireguard`) | 内核态 WireGuard VPN | 官方 feed |
-| **猫点饭主题** (`luci-theme-maofan` + `luci-app-maofan` + `maofan-data` + `maofan-stun`) | 默认 LuCI 主题，含配套家庭网络仪表盘；首次刷机自动设为默认（保留用户已选的 Argon/其它主题） | [huladabang/luci-theme-maofan](https://github.com/huladabang/luci-theme-maofan) feed |
+| **猫点饭主题** (`luci-theme-maofan` + `luci-app-maofan` + `maofan-data` + `maofan-stun` + `nlbwmon`) | 默认 LuCI 主题，含配套家庭网络仪表盘；首次刷机自动设为默认（保留用户已选的 Argon/其它主题） | [huladabang/luci-theme-maofan](https://github.com/huladabang/luci-theme-maofan) feed |
 | **Argon 主题** (`luci-theme-argon`) | 备选 LuCI 主题（标准版保留可切换；极简版默认且唯一主题） | 官方 luci feed |
 | **tcpdump** | 命令行抓包（PON/网络调试用） | 官方 packages feed |
 | **PON 管理界面** (`luci-app-rtl9617c-pon`) | RTL9617C PON 状态/配置管理页 | 上游 rtl9617c feed |
