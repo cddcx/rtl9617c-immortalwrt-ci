@@ -92,6 +92,51 @@ jobs:
           rustup target list --installed
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      # 必须先于 Compute cache fingerprints：host 缓存 key 纳入 feeds/packages/lang/rust
+      # 整树指纹，且本步骤会克隆 feeds 并应用 llvm.download-ci-llvm=false 修补，指纹需覆盖
+      # 修补后的真实 rust feed 源码树（不能只看 feeds.conf.default 的 pin）。
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          # mosDNS 处理参考 ZqinKing/wrt_release：mosdns/luci-app-mosdns/geo2txt 整套
+          # 来自 sbwml/luci-app-mosdns v5 feed；删除官方 packages feed 的同名包，
+          # 避免 APK 同名文件冲突（硬错误）。
+          rm -rf feeds/packages/net/mosdns
+          # luci-app-mosdns 依赖 v2ray-geoip/geosite：删除官方 v2ray-geodata，换 sbwml 版（geodata feed）
+          rm -rf feeds/packages/net/v2ray-geodata
+          # mosDNS 三件套 + v2ray geodata 按 sbwml README 官方方式克隆进 package/ 树：
+          # 其仓库为根级 Makefile/多包混合布局，feed 扫描器无法索引（首建中 geodata feed
+          # 被整体忽略、mosdns 核心包静默丢失导致 APK 选包失败），package/ 树扫描无此问题
+          git clone --depth 1 -b v5 https://github.com/sbwml/luci-app-mosdns package/mosdns
+          git -C package/mosdns checkout a8a6caffe04167dbb17407a63463eb4ce7243873
+          git clone --depth 1 https://github.com/sbwml/v2ray-geodata package/v2ray-geodata
+          git -C package/v2ray-geodata checkout 2e3845caae172326f02b3406048c7a3613f3dee5
+          # mosdns v5.3.4 go.mod 要求 go>=1.24.9，官方 golang 可能偏旧：按 wrt_release 换 sbwml golang 27.x
+          rm -rf feeds/packages/lang/golang
+          git clone --depth 1 -b 27.x https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
+          # 默认配置调整（与 wrt_release update_mosdns_deconfig 一致）：缓存 8000→300、端口 5335→5336
+          sed -i 's/8000/300/g; s/5335/5336/g' package/mosdns/luci-app-mosdns/root/etc/config/mosdns
+          # fix: rust host 编译时 rust-lang ci-artifacts 404（rustc 1.96.1 无预编译 LLVM），
+          # 改为源码编译 LLVM（与官方 master packages feed 现状一致）。
+          # 借鉴 ponwrt-AN7581：grep 前置防御——feed 升级后若上游改写/迁移该行，
+          # 立即显式报错前移失败点，而不是 sed 静默无效、1 小时后才在 rust 编译处挂掉
+          RUST_MK=feeds/packages/lang/rust/Makefile
+          if grep -q 'llvm\.download-ci-llvm=true' "$RUST_MK"; then
+            sed -i 's/llvm\.download-ci-llvm=true/llvm.download-ci-llvm=false/g' "$RUST_MK"
+          elif grep -q 'llvm\.download-ci-llvm=false' "$RUST_MK"; then
+            echo "rust download-ci-llvm 已是 false，无需修补"
+          else
+            echo "::error::rust Makefile 未匹配 download-ci-llvm（$RUST_MK），上游结构可能已变更，请人工检查" && exit 1
+          fi
+          ./scripts/feeds install -a
+          # 默认主题：首次刷机或由 vantage 升级时切到猫点饭；用户已主动选 Argon/其它主题时保留其选择
+          mkdir -p package/base-files/files/etc/uci-defaults
+          printf '%s\n' '#!/bin/sh' '[ -f /etc/config/.maofan-default-applied ] && exit 0' 'uci -q set luci.main.mediaurlbase=/luci-static/maofan' 'uci -q commit luci' 'touch /etc/config/.maofan-default-applied' 'exit 0' > package/base-files/files/etc/uci-defaults/99_luci-theme-maofan-default
+          chmod +x package/base-files/files/etc/uci-defaults/99_luci-theme-maofan-default
+          # nlbwmon 后端安装后默认不 enable：首次启动自动启用并拉起，maofan 流量统计/审计与 LuCI 带宽监控可直接使用
+          printf '%s\n' '#!/bin/sh' '[ -x /etc/init.d/nlbwmon ] || exit 0' '/etc/init.d/nlbwmon enable' '/etc/init.d/nlbwmon restart' 'exit 0' > package/base-files/files/etc/uci-defaults/98_nlbwmon-enable
+          chmod +x package/base-files/files/etc/uci-defaults/98_nlbwmon-enable
+
       # ===== 动态缓存（v4：内容指纹寻址 + 滚动最新快照 + 仅 main 写缓存）=====
       # 在 v3 基础上按 ba5f3f3 构建实测复盘修正：
       # 1) restore 与 save 拆开：restore 对所有 ref 只读，save 仅在 refs/heads/main 且编译成功后执行，
@@ -162,7 +207,31 @@ jobs:
           h = hashlib.sha256(); add_tree(h, 'toolchain')
           tc_fp = h.hexdigest()[:24]
 
-          host_fp = hashlib.sha256(f'host\n{fw_fp}\n{tools_fp}'.encode()).hexdigest()[:24]
+          # rust feed（feeds/packages/lang/rust，Update and install feeds 之后已含本仓库
+          # llvm.download-ci-llvm=false 修补）决定 staging_dir/host 下 rustc/cargo 与
+          # .rust_installed 的内容（随 host 缓存保存）。把整树指纹纳入 host key：rust 升级/
+          # 配置变更时 host key 随之轮换，不再覆盖同名 host 条目，使 host 缓存与 rusthost 戳
+          # 缓存按相同 feed 版本成对回滚（旧版本仍可命中成对的 host+rusthost 快照）。
+          # 目标 toolchain 指纹不纳入 host key：rust host 工具不依赖目标工具链，避免工具链
+          # 变化时无谓重传 770MB host 快照。
+          h = hashlib.sha256()
+          rust_top = 'feeds/packages/lang/rust'
+          if os.path.isdir(rust_top):
+              for dirpath, dirnames, filenames in os.walk(rust_top, topdown=True):
+                  dirnames[:] = sorted(d for d in dirnames if d != '.git')
+                  for name in sorted(filenames):
+                      p = os.path.join(dirpath, name)
+                      if os.path.isfile(p) and not os.path.islink(p):
+                          h.update(p.replace(os.sep, '/').encode())
+                          h.update(b'\0')
+                          with open(p, 'rb') as f:
+                              for chunk in iter(lambda: f.read(1 << 20), b''):
+                                  h.update(chunk)
+          else:
+              h.update(b'<missing-feeds-rust>\n')
+          rust_feed_fp = h.hexdigest()[:24]
+
+          host_fp = hashlib.sha256(f'host\n{fw_fp}\n{tools_fp}\n{rust_feed_fp}'.encode()).hexdigest()[:24]
           tc_key_fp = hashlib.sha256(f'tc\n{fw_fp}\n{tc_fp}'.encode()).hexdigest()[:24]
 
           # 静态层（toolchain/host）相关的配置指纹：target 元数据 Makefile 与 workflow 的
@@ -217,10 +286,11 @@ jobs:
               f.write(f'fw_fp={fw_fp}\n')
               f.write(f'host_fp={host_fp}\n')
               f.write(f'tc_fp={tc_key_fp}\n')
+              f.write(f'rust_feed_fp={rust_feed_fp}\n')
               f.write(f'static_cfg_fp={static_cfg_fp}\n')
               f.write(f'static_suffix={static_suffix}\n')
               f.write(f'static_cfg_lines={static_cfg_lines}\n')
-          print(f"cache fingerprints: fw={fw_fp} tools={tools_fp} tc={tc_fp} -> host_key={host_fp} tc_key={tc_key_fp} static_cfg={static_cfg_fp} lines={static_cfg_lines} suffix={static_suffix or '-'}")
+          print(f"cache fingerprints: fw={fw_fp} tools={tools_fp} tc={tc_fp} rust_feed={rust_feed_fp} -> host_key={host_fp} tc_key={tc_key_fp} static_cfg={static_cfg_fp} lines={static_cfg_lines} suffix={static_suffix or '-'}")
           PY
 
       # 框架指纹探针（几字节文件，记录上次成功构建所用的 FW_FP）。key 由 FW_FP 决定：
@@ -374,47 +444,53 @@ jobs:
             echo "==> fingerprints match cached layers; changed tool packages will rebuild individually"
           fi
 
-      - name: Update and install feeds
+      # ===== Rust host 构建缓存 + 引导缓存（v4 增补）=====
+      # rust/host（feeds/packages/lang/rust）的 HOST_BUILD_DIR=$(BUILD_DIR)/host/rustc-<ver>-src
+      # 实际落在 build_dir/target-*/host（实测 23G），不在 host 缓存的 4 个路径
+      # （staging_dir/{host,hostpkg}、build_dir/{host,hostpkg}）内 → 每轮都从源码跑 x.py
+      # 编 rustc/rust-std/cargo/llvm-tools，耗时 120~194 分钟、占编译时长约 95%，是编译
+      # 关键路径（shadowsocks-rust 等 rust 包因 PKG_BUILD_DEPENDS rust/host 被它阻塞）。
+      # 23G 无法进缓存，但 make 判定 host-compile 完成只需戳记：
+      #   build_dir/target-*/host/rustc-*/.prepared*/.configured/.built
+      #   + staging_dir/*/stamp/.rust_installed（安装产物与安装戳已在 host 缓存里）
+      # 因此这里只单独缓存/还原戳记快照 .ci-rusthost（几 KB），并由 Refresh 步按序刷新；
+      # rust 包与目标 rust 包只使用 staging_dir/host 的 rustc/cargo，不读取该构建目录。
+      # rusthost key = rust feed 源码指纹（fp 步在 Update feeds 后统一计算）+ fw 指纹 +
+      # toolchain 指纹 + static_suffix，仅精确命中；任一输入变化都换 key 触发重编（不会用旧戳跳过）。
+      # 方向2：同时缓存 x.py --bootstrap-cache-path=$(DL_DIR)/rustc 下载的 stage0 工具链压缩包
+      # （rustboot，key = rust feed 指纹 + static_suffix），真正重编 rust 时免去重复下载。
+      - name: Compute rust host cache key
+        id: rustfp
+        env:
+          FW_FP: ${{ steps.fp.outputs.fw_fp }}
+          TC_KEY_FP: ${{ steps.fp.outputs.tc_fp }}
+          RUST_FEED_FP: ${{ steps.fp.outputs.rust_feed_fp }}
         run: |
-          ./scripts/feeds update -a
-          # mosDNS 处理参考 ZqinKing/wrt_release：mosdns/luci-app-mosdns/geo2txt 整套
-          # 来自 sbwml/luci-app-mosdns v5 feed；删除官方 packages feed 的同名包，
-          # 避免 APK 同名文件冲突（硬错误）。
-          rm -rf feeds/packages/net/mosdns
-          # luci-app-mosdns 依赖 v2ray-geoip/geosite：删除官方 v2ray-geodata，换 sbwml 版（geodata feed）
-          rm -rf feeds/packages/net/v2ray-geodata
-          # mosDNS 三件套 + v2ray geodata 按 sbwml README 官方方式克隆进 package/ 树：
-          # 其仓库为根级 Makefile/多包混合布局，feed 扫描器无法索引（首建中 geodata feed
-          # 被整体忽略、mosdns 核心包静默丢失导致 APK 选包失败），package/ 树扫描无此问题
-          git clone --depth 1 -b v5 https://github.com/sbwml/luci-app-mosdns package/mosdns
-          git -C package/mosdns checkout a8a6caffe04167dbb17407a63463eb4ce7243873
-          git clone --depth 1 https://github.com/sbwml/v2ray-geodata package/v2ray-geodata
-          git -C package/v2ray-geodata checkout 2e3845caae172326f02b3406048c7a3613f3dee5
-          # mosdns v5.3.4 go.mod 要求 go>=1.24.9，官方 golang 可能偏旧：按 wrt_release 换 sbwml golang 27.x
-          rm -rf feeds/packages/lang/golang
-          git clone --depth 1 -b 27.x https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
-          # 默认配置调整（与 wrt_release update_mosdns_deconfig 一致）：缓存 8000→300、端口 5335→5336
-          sed -i 's/8000/300/g; s/5335/5336/g' package/mosdns/luci-app-mosdns/root/etc/config/mosdns
-          # fix: rust host 编译时 rust-lang ci-artifacts 404（rustc 1.96.1 无预编译 LLVM），
-          # 改为源码编译 LLVM（与官方 master packages feed 现状一致）。
-          # 借鉴 ponwrt-AN7581：grep 前置防御——feed 升级后若上游改写/迁移该行，
-          # 立即显式报错前移失败点，而不是 sed 静默无效、1 小时后才在 rust 编译处挂掉
-          RUST_MK=feeds/packages/lang/rust/Makefile
-          if grep -q 'llvm\.download-ci-llvm=true' "$RUST_MK"; then
-            sed -i 's/llvm\.download-ci-llvm=true/llvm.download-ci-llvm=false/g' "$RUST_MK"
-          elif grep -q 'llvm\.download-ci-llvm=false' "$RUST_MK"; then
-            echo "rust download-ci-llvm 已是 false，无需修补"
-          else
-            echo "::error::rust Makefile 未匹配 download-ci-llvm（$RUST_MK），上游结构可能已变更，请人工检查" && exit 1
-          fi
-          ./scripts/feeds install -a
-          # 默认主题：首次刷机或由 vantage 升级时切到猫点饭；用户已主动选 Argon/其它主题时保留其选择
-          mkdir -p package/base-files/files/etc/uci-defaults
-          printf '%s\n' '#!/bin/sh' '[ -f /etc/config/.maofan-default-applied ] && exit 0' 'uci -q set luci.main.mediaurlbase=/luci-static/maofan' 'uci -q commit luci' 'touch /etc/config/.maofan-default-applied' 'exit 0' > package/base-files/files/etc/uci-defaults/99_luci-theme-maofan-default
-          chmod +x package/base-files/files/etc/uci-defaults/99_luci-theme-maofan-default
-          # nlbwmon 后端安装后默认不 enable：首次启动自动启用并拉起，maofan 流量统计/审计与 LuCI 带宽监控可直接使用
-          printf '%s\n' '#!/bin/sh' '[ -x /etc/init.d/nlbwmon ] || exit 0' '/etc/init.d/nlbwmon enable' '/etc/init.d/nlbwmon restart' 'exit 0' > package/base-files/files/etc/uci-defaults/98_nlbwmon-enable
-          chmod +x package/base-files/files/etc/uci-defaults/98_nlbwmon-enable
+          python3 - <<'PY'
+          import hashlib, os
+          feed_fp = os.environ['RUST_FEED_FP']
+          rusthost_fp = hashlib.sha256(
+              f"rusthost\n{os.environ['FW_FP']}\n{os.environ['TC_KEY_FP']}\n{feed_fp}\n".encode()
+          ).hexdigest()[:24]
+          rustboot_fp = hashlib.sha256(f"rustboot\n{feed_fp}\n".encode()).hexdigest()[:24]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'rust_feed_fp={feed_fp}\n')
+              f.write(f'rusthost_fp={rusthost_fp}\n')
+              f.write(f'rustboot_fp={rustboot_fp}\n')
+          print(f"rust cache keys: feed={feed_fp} rusthost={rusthost_fp} rustboot={rustboot_fp}")
+          PY
+
+      - name: Restore rust host build cache
+        id: rusthost_cache
+        # 只在 host/toolchain 缓存确实还原成功、静态层未被判定失效时还原 rust 戳：
+        # 静态层冷编已清掉 staging_dir/host 的 rust 安装产物，此时必须重编 rust 而非跳过；
+        # 仅 tools 变化时 host 缓存走前缀回退（cache-hit=false 但 matched-key 非空），
+        # staging_dir/host 的 rust 安装产物仍在且 rust 本身不依赖 tools/ 产物，可继续复用戳。
+        if: steps.host_cache.outputs.cache-matched-key != '' && steps.tc_cache.outputs.cache-hit == 'true' && steps.fwcheck.outputs.fw_changed != 'true' && steps.fwcheck.outputs.cfg_changed != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: .ci-rusthost
+          key: rusthost-rtl9617c-v4-${{ steps.rustfp.outputs.rusthost_fp }}${{ steps.fp.outputs.static_suffix }}
 
       # 统一源码时间戳（关键提速项）：GitHub Checkout 每次给文件打当次构建时间，而 OpenWrt 的
       # HOST_STAMP_PREPARED 文件名 = .prepared<PKG_FILES_MD5>_<conf>，PKG_FILES_MD5 是包目录下
@@ -847,6 +923,105 @@ jobs:
             echo "incomplete=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # rust host 缓存只还原戳记快照（.ci-rusthost/build_dir/target-*/host/rustc-*，不含 23G
+      # 构建目录）。在刷新戳之前把它们放回 build_dir：缺任一必需戳的目录不还原（保守重编），
+      # 完整还原后由下一步按 prepared → configured → built 顺序刷新，且 staging_dir/*/stamp/
+      # .rust_installed 在 touch_stamp_dirs 中最后刷新，满足 host-compile 的全部戳依赖。
+      # 守卫：host 缓存中必须已有 .rust_installed（rust 安装产物与安装戳都在 host 缓存里）；
+      # 缺失说明 host 快照比 rusthost 戳旧，直接放戳会只跑 Host/Install 并因 build/dist 不存在
+      # 而失败。此时拒绝放戳（本轮完整重编 rust），并把残缺/失配的 rusthost 快照判为残缺：
+      # 自愈删除旧条目（否则同名 key 不可变导致 Save 跳过、坏快照永远命中），供 Save 重写。
+      - name: Stage rust host build stamps
+        id: ruststage
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUSTHOST_KEY: rusthost-rtl9617c-v4-${{ steps.rustfp.outputs.rusthost_fp }}${{ steps.fp.outputs.static_suffix }}
+          RUST_FEED_FP: ${{ steps.fp.outputs.rust_feed_fp }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          incomplete=0
+          if [ ! -d .ci-rusthost ]; then
+            echo "no cached rust host stamps to stage"
+          elif [ ! -f staging_dir/host/.ci_rust_feed_fp ]; then
+            echo "::warning::restored host cache has no rust feed marker; refusing to stage stamps (rust host will rebuild)"
+            incomplete=1
+          elif [ "$(tr -d '\r\n' < staging_dir/host/.ci_rust_feed_fp)" != "$RUST_FEED_FP" ]; then
+            echo "::warning::restored host cache rust feed marker mismatch (host=$(tr -d '\r\n' < staging_dir/host/.ci_rust_feed_fp) current=$RUST_FEED_FP); refusing to stage stamps (rust host will rebuild)"
+            incomplete=1
+          elif [ ! -f staging_dir/host/stamp/.rust_installed ] && [ ! -f staging_dir/hostpkg/stamp/.rust_installed ]; then
+            echo "::warning::cached rust host stamps restored but host cache has no .rust_installed; refusing to stage stamps (rust host will rebuild)"
+            incomplete=1
+          else
+            n=0
+            for src in .ci-rusthost/build_dir/target-*/host/rustc-*; do
+              [ -d "$src" ] || continue
+              prepared=$(find "$src" -maxdepth 1 -type f -name '.prepared*' -print -quit 2>/dev/null || true)
+              if [ -z "$prepared" ] || [ ! -f "$src/.configured" ] || [ ! -f "$src/.built" ]; then
+                echo "::warning::incomplete cached rust host stamp dir (skipped): $src"
+                incomplete=1
+                continue
+              fi
+              rel="${src#.ci-rusthost/}"
+              mkdir -p "$rel"
+              cp -a "$src"/.prepared* "$src/.configured" "$src/.built" "$rel/"
+              echo "staged rust host stamps: $rel"
+              n=$((n + 1))
+            done
+            echo "staged rust host dirs: $n"
+            if [ "$n" -eq 0 ]; then
+              echo "::warning::cached rust host stamp snapshot has no complete rustc build dir; treating snapshot as incomplete"
+              incomplete=1
+            fi
+          fi
+          if [ "$incomplete" -eq 1 ]; then
+            echo "incomplete=true" >> "$GITHUB_OUTPUT"
+            python3 - <<'PY' || echo "::warning::failed to delete incomplete rust host cache entry (next run may hit it again)"
+          import json, os, urllib.parse, urllib.request
+          token = os.environ.get('GITHUB_TOKEN', '')
+          repo = os.environ.get('GITHUB_REPOSITORY', '')
+          key = os.environ.get('RUSTHOST_KEY', '')
+          if token and repo and key:
+              api = f"https://api.github.com/repos/{repo}/actions/caches"
+              headers = {
+                  'Authorization': f'Bearer {token}',
+                  'Accept': 'application/vnd.github+json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'cache-prune',
+              }
+              q = urllib.parse.urlencode({'key': key, 'per_page': 100})
+              req = urllib.request.Request(f'{api}?{q}', headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.load(resp)
+              found = False
+              for c in data.get('actions_caches', []):
+                  if c.get('key') == key:
+                      found = True
+                      dreq = urllib.request.Request(f"{api}/{c['id']}", method='DELETE', headers=headers)
+                      with urllib.request.urlopen(dreq, timeout=30):
+                          pass
+                      print(f"deleted incomplete rust host cache entry {key} (id={c['id']})")
+              if not found:
+                  print(f"no stale rust host cache entry present for {key}")
+          else:
+              print("incomplete rust host cache detected (deletion skipped: missing token/repo/key)")
+          PY
+          else
+            echo "incomplete=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 还原 dl/rustc 引导缓存放在 Stage 之后：除 rusthost 未精确命中（含还原步被跳过）
+      # 外，精确命中但 Stage 判定 marker 失配/目录残缺/.rust_installed 缺失而拒绝放戳时，
+      # 本轮同样会真正重编 rust，也必须还原 bootstrap（否则要重新下载 stage0，且 Save 会
+      # 撞上旧同名 key 静默失败）。正常命中且放戳成功的轮次仍跳过还原，不白下载。
+      - name: Restore rust bootstrap cache
+        id: rustboot_cache
+        if: steps.rusthost_cache.outputs.cache-hit != 'true' || steps.ruststage.outputs.incomplete == 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: dl/rustc
+          key: rustboot-rtl9617c-v4-${{ steps.rustfp.outputs.rustboot_fp }}${{ steps.fp.outputs.static_suffix }}
+
       # 还原缓存里的构建戳保持 main 构建时的相对顺序；再按依赖顺序把它们逐层刷新为当前时间
       # （prepared → configured → built → installed → meta，每层 sleep 1 保证严格递增），确保
       # stamp 比归一化源码、dl 文件与下层 stamp 都新：缓存解包即便 mtime 有并列/丢失也不会误判，
@@ -907,11 +1082,11 @@ jobs:
             echo "  meta stamps: $n files"
           }
           echo "=== refresh restored build stamps: prepared -> configured -> built -> installed -> meta ==="
-          touch_named '.prepared*' build_dir/host build_dir/hostpkg build_dir/toolchain-*
+          touch_named '.prepared*' build_dir/host build_dir/hostpkg build_dir/toolchain-* build_dir/target-*/host
           sleep 1
-          touch_named '.configured' build_dir/host build_dir/hostpkg build_dir/toolchain-*
+          touch_named '.configured' build_dir/host build_dir/hostpkg build_dir/toolchain-* build_dir/target-*/host
           sleep 1
-          touch_named '.built' build_dir/host build_dir/hostpkg build_dir/toolchain-*
+          touch_named '.built' build_dir/host build_dir/hostpkg build_dir/toolchain-* build_dir/target-*/host
           sleep 1
           touch_stamp_dirs
           sleep 1
@@ -1051,6 +1226,52 @@ jobs:
           printf '%s\n' "${{ steps.fp.outputs.fw_fp }}" > .ci-meta/fw_fp
           printf '%s\n' "${{ steps.fp.outputs.static_cfg_fp }}" > .ci-meta/static_cfg
 
+      # 编译成功后快照 rust host 的顶层构建戳到 .ci-rusthost（几 KB，供 Save rust host build
+      # cache）；同时探测 dl/rustc 引导缓存是否存在（本轮真重编了 rust 才可能有内容）。
+      - name: Snapshot rust host build cache payloads
+        id: rustsnap
+        if: success() && github.ref == 'refs/heads/main'
+        env:
+          RUST_FEED_FP: ${{ steps.fp.outputs.rust_feed_fp }}
+        run: |
+          set -euo pipefail
+          rm -rf .ci-rusthost
+          n=0
+          shopt -s nullglob
+          for d in build_dir/target-*/host/rustc-*; do
+            [ -d "$d" ] || continue
+            prepared=$(find "$d" -maxdepth 1 -type f -name '.prepared*' -print -quit 2>/dev/null || true)
+            if [ -z "$prepared" ] || [ ! -f "$d/.configured" ] || [ ! -f "$d/.built" ]; then
+              echo "::warning::rust host build dir incomplete, not cached: $d"
+              continue
+            fi
+            dest=".ci-rusthost/$d"
+            mkdir -p "$dest"
+            cp -a "$d"/.prepared* "$d/.configured" "$d/.built" "$dest/"
+            echo "snapshotted rust host stamps: $d"
+            n=$((n + 1))
+          done
+          installed=0
+          if [ -n "$(find staging_dir/host/stamp staging_dir/hostpkg/stamp -maxdepth 1 -type f -name '.rust_installed' -print -quit 2>/dev/null || true)" ]; then
+            installed=1
+          fi
+          echo "rust host stamp dirs: $n; installed stamp present: $installed"
+          # 在 host 缓存内写入当前 rust feed 指纹标记（staging_dir/host 在 host 缓存路径内）：
+          # Stage 步还原 host 后会校验该标记与当前 rust feed 指纹一致，防止跨 feed 版本/
+          # 前缀回退还原到与 rusthost 戳不匹配的 host 快照时误跳过 rust 重编。
+          mkdir -p staging_dir/host
+          printf '%s\n' "$RUST_FEED_FP" > staging_dir/host/.ci_rust_feed_fp
+          if [ "$n" -ge 1 ] && [ "$installed" -eq 1 ]; then
+            echo "stamps_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stamps_ready=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d dl/rustc ] && [ -n "$(find dl/rustc -type f -print -quit 2>/dev/null || true)" ]; then
+            echo "boot_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "boot_ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # ===== 仅 main 分支、编译成功后保存缓存（save 与 restore 分离，tag/手动构建不写副本）=====
       - name: Save framework probe
         if: success() && github.ref == 'refs/heads/main' && steps.probe.outputs.cache-hit != 'true'
@@ -1070,8 +1291,51 @@ jobs:
             build_dir/toolchain-*
           key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}${{ steps.fp.outputs.static_suffix }}
 
+      # 编译期一旦重编 rust host（rusthost 戳缓存 miss，或 Stage 判定快照残缺/缺 .rust_installed
+      # 而拒绝放戳），staging_dir/host 的 rustc/cargo/.rust_installed 已是新产物；但 host 缓存 key
+      # 只由 fw/tools 指纹决定，本轮仍 exact hit，且 Save 不会覆盖同名 key。先按精确 key 删除
+      # 旧 host 条目，确保下面的 Save host tools 能写回与最新 rusthost 戳匹配的 host 快照
+      # （避免下一轮 host 命中旧 rust 产物/缺安装戳，而新 rusthost 戳命中跳过编译）。
+      - name: Drop stale host cache entry before save
+        id: hostdrop
+        if: success() && github.ref == 'refs/heads/main' && steps.host_cache.outputs.cache-hit == 'true' && steps.rustsnap.outputs.stamps_ready == 'true' && (steps.rusthost_cache.outputs.cache-hit != 'true' || steps.ruststage.outputs.incomplete == 'true')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOST_KEY: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}${{ steps.fp.outputs.static_suffix }}
+        run: |
+          python3 - <<'PY' || echo "::warning::failed to pre-delete stale host cache entry (save may fail if key already exists)"
+          import json, os, urllib.parse, urllib.request
+          token = os.environ.get('GITHUB_TOKEN', '')
+          repo = os.environ.get('GITHUB_REPOSITORY', '')
+          key = os.environ.get('HOST_KEY', '')
+          if token and repo and key:
+              api = f"https://api.github.com/repos/{repo}/actions/caches"
+              headers = {
+                  'Authorization': f'Bearer {token}',
+                  'Accept': 'application/vnd.github+json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'cache-prune',
+              }
+              q = urllib.parse.urlencode({'key': key, 'per_page': 100})
+              req = urllib.request.Request(f'{api}?{q}', headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.load(resp)
+              found = False
+              for c in data.get('actions_caches', []):
+                  if c.get('key') == key:
+                      found = True
+                      dreq = urllib.request.Request(f"{api}/{c['id']}", method='DELETE', headers=headers)
+                      with urllib.request.urlopen(dreq, timeout=30):
+                          pass
+                      print(f"deleted stale host cache entry before save: {key} (id={c['id']})")
+              if not found:
+                  print(f"no stale host cache entry present for {key}")
+          else:
+              print("stale host entry pre-delete skipped: missing token/repo/key")
+          PY
+
       - name: Save host tools
-        if: success() && github.ref == 'refs/heads/main' && steps.host_cache.outputs.cache-hit != 'true'
+        if: success() && github.ref == 'refs/heads/main' && (steps.host_cache.outputs.cache-hit != 'true' || (steps.rustsnap.outputs.stamps_ready == 'true' && (steps.rusthost_cache.outputs.cache-hit != 'true' || steps.ruststage.outputs.incomplete == 'true')))
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
@@ -1081,6 +1345,22 @@ jobs:
             build_dir/host
             build_dir/hostpkg
           key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}${{ steps.fp.outputs.static_suffix }}
+
+      - name: Save rust host build cache
+        if: success() && github.ref == 'refs/heads/main' && (steps.rusthost_cache.outputs.cache-hit != 'true' || steps.ruststage.outputs.incomplete == 'true') && steps.rustsnap.outputs.stamps_ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: .ci-rusthost
+          key: rusthost-rtl9617c-v4-${{ steps.rustfp.outputs.rusthost_fp }}${{ steps.fp.outputs.static_suffix }}
+
+      - name: Save rust bootstrap cache
+        if: success() && github.ref == 'refs/heads/main' && steps.rustboot_cache.outputs.cache-hit != 'true' && steps.rustsnap.outputs.boot_ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: dl/rustc
+          key: rustboot-rtl9617c-v4-${{ steps.rustfp.outputs.rustboot_fp }}${{ steps.fp.outputs.static_suffix }}
 
       - name: Save ccache
         if: success() && github.ref == 'refs/heads/main'
@@ -1229,6 +1509,9 @@ jobs:
               'gomod-rtl9617c-v4-': 1,
               # 包级缓存（libcronet + sing-box）：内容寻址，最多留 2 份（旧配置回滚用）
               'singboxpkg-rtl9617c-v4-': 2,
+              # rust host 戳记快照（几 KB）与 dl/rustc 引导缓存：内容寻址，最多留 2 份
+              'rusthost-rtl9617c-v4-': 2,
+              'rustboot-rtl9617c-v4-': 2,
           }
           V4_PREFIXES = tuple(FAMILIES.keys())
           LEGACY_FAMILIES = (
