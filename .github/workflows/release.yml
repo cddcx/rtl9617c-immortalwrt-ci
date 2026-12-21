@@ -133,7 +133,7 @@ jobs:
           mkdir -p package/base-files/files/etc/uci-defaults
           printf '%s\n' '#!/bin/sh' '[ -f /etc/config/.maofan-default-applied ] && exit 0' 'uci -q set luci.main.mediaurlbase=/luci-static/maofan' 'uci -q commit luci' 'touch /etc/config/.maofan-default-applied' 'exit 0' > package/base-files/files/etc/uci-defaults/99_luci-theme-maofan-default
           chmod +x package/base-files/files/etc/uci-defaults/99_luci-theme-maofan-default
-          # nlbwmon 后端安装后默认不 enable：首次启动自动启用并拉起，maofan 流量统计/审计与 LuCI 带宽监控可直接使用
+          # nlbwmon 后端安装后默认不 enable：首次启动自动启用并拉起，供 MaoFan 仪表盘月度/协议级流量统计使用（不打包 LuCI 前端）
           printf '%s\n' '#!/bin/sh' '[ -x /etc/init.d/nlbwmon ] || exit 0' '/etc/init.d/nlbwmon enable' '/etc/init.d/nlbwmon restart' 'exit 0' > package/base-files/files/etc/uci-defaults/98_nlbwmon-enable
           chmod +x package/base-files/files/etc/uci-defaults/98_nlbwmon-enable
 
@@ -561,8 +561,9 @@ jobs:
           CONFIG_PACKAGE_maofan-data=y
           CONFIG_PACKAGE_maofan-stun=y
           CONFIG_PACKAGE_nlbwmon=y
-          # nlbwmon 前端页面：maofan 仪表盘与独立「带宽监控」页共用的流量审计界面
-          CONFIG_PACKAGE_luci-app-nlbwmon=y
+          # 不带 luci-app-nlbwmon 前端与中文翻译包：流量统计统一走 MaoFan 仪表盘，
+          # 后端保留供其统计月度与按协议/端口流量（zh_Hans 默认会选中翻译包，需显式关闭）
+          # CONFIG_PACKAGE_luci-i18n-nlbwmon-zh-cn is not set
           # 保留 Argon，可在 LuCI「系统 → 语言与风格」里随时切换
           CONFIG_PACKAGE_luci-theme-argon=y
           # RTL9617C PON 管理界面 + tcpdump
