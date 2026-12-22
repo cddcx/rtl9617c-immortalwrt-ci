@@ -9,7 +9,7 @@ name: Sync Upstream
 #    Build Dev Firmware（与 main 构建并行，dev 只读复用 main 已有缓存）。
 #
 # 冲突自动处理（main 合上游）：
-#   - .github/workflows/*  → 保留本仓库版本（含自定义包配置）
+#   - .github/*            → 保留本仓库版本（含自定义包配置，合并后整棵 .github 还原为本仓库版）
 #   - feeds.conf.default   → 采用上游版本后重新追加自定义 feed（maofan/usque）
 #   - 合并（含无冲突合并）后 .github 整棵树统一还原为本仓库版本：丢弃上游自带 CI 文件
 #     （如 openwrt-builder.yml），否则 GITHUB_TOKEN 缺 workflows 权限会导致 push main 被拒
@@ -81,9 +81,9 @@ jobs:
             AUTO_RESOLVE=1
             for f in $CONFLICTS; do
               case "$f" in
-                # 本仓库专属文件：保留自己的版本
-                .github/workflows/*)
-                  git checkout --ours -- "$f" 2>/dev/null || true ;;
+                # 本仓库专属 CI 文件（含上游新增/改写的 action、脚本、required-packages 等）：保留自己的版本
+                .github/*)
+                  git checkout --ours -- "$f" 2>/dev/null || git rm -fq --ignore-unmatch -- "$f" || true ;;
                 # feeds 配置：以上游为基础，随后重新追加自定义 feed
                 feeds.conf.default)
                   git checkout --theirs -- "$f" 2>/dev/null || true ;;
@@ -175,6 +175,8 @@ jobs:
           git show main:feeds.conf.default \
             | grep -vE '^src-git (maofan|usque) |^#.*(猫点饭|MaoFan|usque)' > feeds.conf.default
           git add feeds.conf.default
+          # dev 极简版不含 usque/smartdns：不携带 main 的 usque 分流 overlay（files/etc）
+          git rm -rq --ignore-unmatch files/etc 2>/dev/null || true
           if [ "$MERGE_RC" -ne 0 ]; then
             git add -A
             git commit --no-edit
