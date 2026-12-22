@@ -231,8 +231,8 @@ jobs:
           exit 1
 
       - name: Trigger dev firmware build
-        # 与 main 一致：dev 已推送成功后才 dispatch；GITHUB_TOKEN push 不触发 dev 工作流
-        if: ${{ !cancelled() && steps.push_main.outcome == 'success' && steps.push_dev.outcome == 'success' }}
+        # dev 已推送成功即 dispatch（dev 与 main 构建解耦；即使本次仅 main→dev 合并推送、无上游新提交也触发）
+        if: ${{ !cancelled() && steps.push_dev.outcome == 'success' }}
         run: |
           sleep 10
           for i in 1 2 3 4; do
