@@ -1,7 +1,6 @@
 name: Build Firmware Release
-# 运行标题带上上游同步标记：Dev Build After Main 仅凭该标记识别“上游自动同步触发的 main 构建”，
-# 手动 push main 或 Actions 页手动 dispatch 正式构建均不带标记，不会联动触发 dev 构建。
-run-name: "Build Firmware Release${{ github.event_name == 'workflow_dispatch' && inputs.from_upstream_sync == 'true' && ' (upstream-sync)' || '' }}"
+# 运行标题固定为工作流名（构建名）
+run-name: "Build Firmware Release"
 
 on:
   # 所有 push（main 分支 / v* tag），job 内按 ref 分流
@@ -17,11 +16,6 @@ on:
         options:
           - 'true'
           - 'false'
-      from_upstream_sync:
-        description: '内部参数（仅供 Sync Upstream 使用）：由上游同步触发的 main 构建设为 true，成功后联动触发 dev 构建'
-        required: false
-        default: 'false'
-        type: string
 
 permissions:
   contents: write

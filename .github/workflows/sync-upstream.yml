@@ -5,9 +5,8 @@ name: Sync Upstream
 #    （完整编译并发布以日期 YYMMDD 为版本号的正式 Release）
 # 2) dev：GitHub schedule 只在默认分支 (main) 生效，dev 自身工作流的 cron 不会运行，
 #    因此由本工作流统一完成：main 推送后再把 main 合并进 dev（源码树与 main 保持一致，
-#    仅保留 dev 自己的差异）并推送；dev 构建不在此时立刻触发，而是等 main 的
-#    Build Firmware Release 成功结束后由 workflow_run 工作流 Dev Build After Main
-#    自动 dispatch（此时 main 刚保存最新 ccache 等缓存，dev 只读还原命中率最高）。
+#    仅保留 dev 自己的差异）并推送，推送成功后同样通过 workflow_dispatch API 触发
+#    Build Dev Firmware（与 main 构建并行，dev 只读复用 main 已有缓存）。
 #
 # 冲突自动处理（main 合上游）：
 #   - .github/workflows/*  → 保留本仓库版本（含自定义包配置）
@@ -189,6 +188,7 @@ jobs:
           fi
 
       - name: Push synced dev
+        id: push_dev
         if: steps.sync_dev.outputs.dev_synced == 'clean' || steps.sync_dev.outputs.dev_synced == 'auto'
         run: |
           git push origin dev
@@ -219,7 +219,7 @@ jobs:
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
               "https://api.github.com/repos/${{ github.repository }}/actions/workflows/release.yml/dispatches" \
-              -d '{"ref":"main","inputs":{"upload_release":"true","from_upstream_sync":"true"}}') || HTTP_CODE=000
+              -d '{"ref":"main","inputs":{"upload_release":"true"}}') || HTTP_CODE=000
             echo "attempt $i dispatch http_code=$HTTP_CODE"
             [ "$HTTP_CODE" = "204" ] && exit 0
             echo "--- response body ---"
@@ -228,6 +228,28 @@ jobs:
             sleep 20
           done
           echo "::error::构建触发失败（已重试 4 次），请手动在 Actions 页面 Run workflow"
+          exit 1
+
+      - name: Trigger dev firmware build
+        # 与 main 一致：dev 已推送成功后才 dispatch；GITHUB_TOKEN push 不触发 dev 工作流
+        if: ${{ !cancelled() && steps.push_main.outcome == 'success' && steps.push_dev.outcome == 'success' }}
+        run: |
+          sleep 10
+          for i in 1 2 3 4; do
+            HTTP_CODE=$(curl -sS --max-time 30 -o /tmp/dispatch_dev.log -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/release.yml/dispatches" \
+              -d '{"ref":"dev","inputs":{"commit_note":"sync-upstream","upload_release":"true"}}') || HTTP_CODE=000
+            echo "dev build dispatch attempt $i http_code=$HTTP_CODE"
+            [ "$HTTP_CODE" = "204" ] && exit 0
+            echo "--- response body ---"
+            cat /tmp/dispatch_dev.log 2>/dev/null || true
+            echo ""
+            sleep 20
+          done
+          echo "::error::dev 构建触发失败（已重试 4 次），请手动在 Actions 页面选择 dev 分支 Run workflow"
           exit 1
 
       - name: Report merge conflicts
