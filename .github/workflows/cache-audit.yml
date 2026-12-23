@@ -32,7 +32,7 @@ permissions:
 
 # 共享脚本 .github/scripts/verify_ccache_config.sh 需要 BOARD / SUBTARGET 替换 .config 模板
 env:
-  BOARD: rtl9617c
+  BOARD: taurus
   SUBTARGET: generic
 
 jobs:
